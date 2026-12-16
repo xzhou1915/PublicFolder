@@ -1,0 +1,401 @@
+"""
+FX 远期 book：过去一周哪个货币对的净敞口变化最大。
+
+输入：两份交易快照（pandas DataFrame，一周前 / 最新），列为
+CobDate|Strategy|Type|Ticker|TradeDT|ValueDT|FixingDT|PS1|CCY1|Amount1|PS2|CCY2|Amount2|StartRate|AIMNr
+
+口径：
+- 净敞口 = 货币对下所有"存活"交易的名义金额之和，以 USD 计，PS1=Buy 记正、Sell 记负
+  （即多基础货币为正；USD/xxx 用 Amount1，xxx/USD 用 Amount2；
+  交叉盘如 EUR/HUF 用 Amount1 × 基础货币兑美元汇率，汇率由 usd_rates 传入，如 {'EUR': 1.08}）。
+- 存活 = ValueDT > CobDate；NDF 还要 FixingDT > CobDate（定价后汇率已锁定，不再算 FX 敞口）。
+- 变化 = 最新 − 一周前，按绝对值排序；只出现在一份快照里的货币对，另一份记 0。
+- 拆解按 AIMNr 对比两份快照：新交易 / 到期交割 / NDF定价 / 提前平掉 / 金额修改 / 其他。
+
+用法（Jupyter 里先 sys.path.append 放 mystyle.py 的文件夹）：
+    tbl = exposure_dashboard(latest=df_fwd_latest, week_ago=df_fwd_1W, usd_rates={'EUR': 1.08})
+        左：最新净敞口按大小排名；右：一周变化按大小排名。返回各货币对的表（USD）。
+
+    tbl = net_exposure_change(df_prior, df_now, usd_rates)
+    top = tbl.index[0]
+    trades, cats = explain_change(df_prior, df_now, top)
+    plot_change(tbl, top, cats, "out.png")
+直接运行本文件则用编的样例数据演示。
+"""
+import sys
+from pathlib import Path
+
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+COLUMNS = ["CobDate", "Strategy", "Type", "Ticker", "TradeDT", "ValueDT", "FixingDT",
+           "PS1", "CCY1", "Amount1", "PS2", "CCY2", "Amount2", "StartRate", "AIMNr"]
+CATEGORIES = ["新交易", "到期交割", "NDF定价", "提前平掉", "金额修改", "其他"]
+MN = 1e6
+
+
+# ---------------------------------------------------------------- 计算
+def trade_exposure(df: pd.DataFrame, usd_rates=None) -> pd.DataFrame:
+    """每笔交易加两列：Alive（是否还算 FX 敞口）和 ExpUSD（带符号 USD 敞口，不存活为 0）。
+
+    usd_rates  交叉盘基础货币兑美元汇率，1 单位货币 = 多少 USD，如 {'EUR': 1.08}
+    """
+    d = df.copy()
+    for c in ["CobDate", "TradeDT", "ValueDT", "FixingDT"]:
+        d[c] = pd.to_datetime(d[c], errors="coerce")  # "None" / None -> NaT
+    for c in ["Amount1", "Amount2"]:
+        d[c] = pd.to_numeric(d[c])                    # SQL 读进来的 Decimal -> float
+    sign = d["PS1"].str.strip().str.lower().map({"buy": 1, "sell": -1})
+    if sign.isna().any():
+        raise ValueError(f"PS1 不是 Buy/Sell: {d.loc[sign.isna(), 'PS1'].unique()}")
+    usd = np.where(d["CCY1"] == "USD", d["Amount1"],
+                   np.where(d["CCY2"] == "USD", d["Amount2"], np.nan))
+    cross = np.isnan(usd)
+    if cross.any():
+        rates = usd_rates or {}
+        missing = sorted(set(d.loc[cross, "CCY1"]) - set(rates))
+        if missing:
+            pairs = sorted(d.loc[cross & d["CCY1"].isin(missing), "Ticker"].unique())
+            raise ValueError(f"交叉盘 {pairs} 需要基础货币兑美元的汇率（1 单位货币 = 多少 USD），"
+                             f"缺 {missing}。例如 usd_rates={{'{missing[0]}': 1.08}}")
+        usd = np.where(cross, d["CCY1"].map(rates).astype(float) * d["Amount1"], usd)
+    is_ndf = d["Type"].str.upper().eq("NDF")
+    d["Alive"] = (d["ValueDT"] > d["CobDate"]) & (~is_ndf | (d["FixingDT"] > d["CobDate"]))
+    d["ExpUSD"] = np.where(d["Alive"], sign * usd, 0.0)
+    return d
+
+
+def net_exposure_change(prior: pd.DataFrame, now: pd.DataFrame, usd_rates=None) -> pd.DataFrame:
+    """各货币对一周前 / 最新净敞口（USD）和变化，按 |变化| 从大到小排。"""
+    p = trade_exposure(prior, usd_rates).groupby("Ticker")["ExpUSD"].sum()
+    n = trade_exposure(now, usd_rates).groupby("Ticker")["ExpUSD"].sum()
+    t = pd.concat({"一周前": p, "最新": n}, axis=1).fillna(0.0)
+    t["变化"] = t["最新"] - t["一周前"]
+    return t.loc[t["变化"].abs().sort_values(ascending=False, kind="stable").index]
+
+
+def explain_change(prior: pd.DataFrame, now: pd.DataFrame, ticker: str, usd_rates=None):
+    """把一个货币对的变化拆到每笔交易和每个类别。返回 (逐笔表, 类别汇总)。"""
+    keep = ["AIMNr", "Strategy", "Type", "Ticker", "TradeDT", "ValueDT", "FixingDT",
+            "PS1", "Amount1", "StartRate", "ExpUSD"]
+    p = trade_exposure(prior, usd_rates)
+    n = trade_exposure(now, usd_rates)
+    cob_now = n["CobDate"].max()
+    m = p[keep].merge(n[keep], on="AIMNr", how="outer", suffixes=("_前", "_后"), indicator=True)
+    m["ExpUSD_前"] = m["ExpUSD_前"].fillna(0.0)
+    m["ExpUSD_后"] = m["ExpUSD_后"].fillna(0.0)
+    for c in ["Strategy", "Type", "Ticker", "TradeDT", "ValueDT", "FixingDT", "PS1", "StartRate"]:
+        m[c] = m[f"{c}_后"].combine_first(m[f"{c}_前"])
+    m["变化"] = m["ExpUSD_后"] - m["ExpUSD_前"]
+    m = m[(m["Ticker"] == ticker) & (m["变化"] != 0)].copy()
+
+    def category(r):
+        fixed = r["Type"] == "NDF" and pd.notna(r["FixingDT"]) and r["FixingDT"] <= cob_now
+        if r["_merge"] == "right_only":
+            return "新交易"
+        if r["_merge"] == "left_only":
+            if fixed:
+                return "NDF定价"
+            return "到期交割" if r["ValueDT"] <= cob_now else "提前平掉"
+        # 两份都在
+        if r["ExpUSD_前"] != 0 and r["ExpUSD_后"] == 0:
+            if fixed:
+                return "NDF定价"
+            if r["ValueDT"] <= cob_now:
+                return "到期交割"
+        if r["ExpUSD_前"] != 0 and r["ExpUSD_后"] != 0:
+            return "金额修改"
+        return "其他"
+
+    m["类别"] = m.apply(category, axis=1)
+    m["类别"] = pd.Categorical(m["类别"], CATEGORIES, ordered=True)
+    trades = (m.sort_values(["类别", "变化"])
+               [["类别", "AIMNr", "Strategy", "Type", "TradeDT", "ValueDT", "FixingDT",
+                 "PS1", "StartRate", "ExpUSD_前", "ExpUSD_后", "变化"]]
+               .reset_index(drop=True))
+    cats = trades.groupby("类别", observed=True)["变化"].sum()
+    return trades, cats
+
+
+# ---------------------------------------------------------------- 画图
+def plot_change(tbl: pd.DataFrame, top: str, cats: pd.Series, path) -> None:
+    from matplotlib import font_manager
+    cjk = "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf"  # 中文字体
+    if Path(cjk).exists():
+        font_manager.fontManager.addfont(cjk)
+    plt.rcParams["font.family"] = ["DejaVu Sans", "Droid Sans Fallback"]  # 英文/数字用 DejaVu，中文回退到 Droid
+    plt.rcParams["axes.unicode_minus"] = False
+    pos, neg, total, dim = "#2f6db3", "#d9822b", "#7f8c9d", "#c9d2de"
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.4),
+                                   gridspec_kw={"width_ratios": [1, 1.3]})
+
+    # 左：各货币对变化，最大的高亮
+    s = tbl["变化"] / MN
+    order = list(s.index[::-1])
+    ax1.barh(order, s[order],
+             color=[(pos if s[t] >= 0 else neg) if t == top else dim for t in order])
+    ax1.axvline(0, color="#555", lw=0.8)
+    span = s.abs().max() or 1
+    for i, t in enumerate(order):
+        v = s[t]
+        ax1.text(v + (0.02 * span if v >= 0 else -0.02 * span), i, f"{v:+,.0f}",
+                 va="center", ha="left" if v >= 0 else "right", fontsize=9)
+    ax1.set_xlim(-span * 1.25, span * 1.25)
+    ax1.set_title("过去一周净敞口变化（USD 百万）", fontsize=11)
+    ax1.set_xlabel("正 = 多 USD 增加 / 负 = 空 USD 增加")
+
+    # 右：最大货币对的瀑布图
+    start, end = tbl.loc[top, "一周前"] / MN, tbl.loc[top, "最新"] / MN
+    steps = [(k, v / MN) for k, v in cats.items() if v != 0]
+    labels = ["一周前"] + [k for k, _ in steps] + ["最新"]
+    # 每根柱子：(下沿, 上沿, 数值, 颜色, 标签)；正数标在上沿上方，负数标在下沿下方
+    bars = [(min(0, start), max(0, start), start, total, f"{start:+,.0f}")]
+    running = start
+    for k, v in steps:
+        bars.append((min(running, running + v), max(running, running + v), v,
+                     pos if v >= 0 else neg, f"{v:+,.0f}"))
+        running += v
+    bars.append((min(0, end), max(0, end), end, total, f"{end:+,.0f}"))
+    lo, hi = min(b[0] for b in bars), max(b[1] for b in bars)
+    pad = (hi - lo) * 0.03 or 1
+    level = start
+    for i, (b0, b1, v, c, txt) in enumerate(bars):
+        ax2.bar(i, b1 - b0, bottom=b0, color=c)
+        ax2.text(i, b1 + pad if v >= 0 else b0 - pad, txt, ha="center",
+                 va="bottom" if v >= 0 else "top", fontsize=9)
+        if 0 < i < len(bars):  # 虚线连接上一根柱子的终点
+            ax2.plot([i - 1.4, i - 0.4], [level, level], color="#999", lw=0.7, ls=":")
+            level += v if i < len(bars) - 1 else 0
+    ax2.axhline(0, color="#555", lw=0.8)
+    ax2.set_xticks(range(len(labels)), labels)
+    ax2.set_ylim(lo - 5 * pad, hi + 5 * pad)
+    ax2.set_title(f"{top}：净敞口从 {start:+,.0f} 到 {end:+,.0f}，变化来自哪里（USD 百万）",
+                  fontsize=11)
+
+    for ax in (ax1, ax2):
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- 双栏排名图（mystyle 风格）
+def _mystyle():
+    """找 mystyle.py：先按 sys.path，再找仓库里的 VaRDashboard 文件夹。"""
+    try:
+        import mystyle
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[2] / "VaRDashboard"))
+        try:
+            import mystyle
+        except ImportError:
+            raise ImportError("找不到 mystyle.py。先运行 sys.path.append('放 mystyle.py 的文件夹')") from None
+    return mystyle
+
+
+def _m(ms, usd, signed=True):
+    """USD -> '−98m' / '+2.5m'。"""
+    v = usd / MN
+    return ms.num(v, "m", signed=signed, decimals=0 if abs(v) >= 10 else 1)
+
+
+def _diverging(ms, ax, labels, values, colours, label_colours):
+    """以 0 为中线的横条：正数向右、负数向左，数字标在条的末端。"""
+    y = list(range(len(values)))
+    ax.barh(y, values, color=colours, height=0.72)
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels)
+    ax.axvline(0, color="#9a9a9a", linewidth=0.8)
+    reach = max(abs(values).max(), 1e-9) * 1.35
+    ax.set_xlim(-reach, reach)
+    ms.label_hbars(ax, y, values, [_m(ms, v * MN) for v in values], label_colours)
+    ms.hide_value_axis(ax)
+    ax.spines["left"].set_visible(False)
+
+
+def exposure_dashboard(latest, week_ago, usd_rates=None, top_n=None, highlight=3, title=None,
+                       source=None, save_to="fx_exposure.png", show=True):
+    """左：最新净敞口按大小排名；右：一周变化按大小排名。返回各货币对的表（USD）。
+
+    latest, week_ago  两份交易快照（df_fwd_latest, df_fwd_1W）
+    usd_rates         交叉盘基础货币兑美元汇率，1 单位货币 = 多少 USD，如 {'EUR': 1.08}
+    top_n             每栏只显示前 N 个货币对（None = 全部）
+    highlight         左栏给本周变化最大的几个货币对上色，和右栏对应
+    title             自己写标题；不传就按数据自动写
+    save_to           PNG 路径（None = 不保存）
+    """
+    ms = _mystyle()
+    ms.use()
+    tbl = net_exposure_change(week_ago, latest, usd_rates)
+    cob_now = pd.to_datetime(latest["CobDate"]).max()
+    cob_prior = pd.to_datetime(week_ago["CobDate"]).max()
+
+    now = tbl[tbl["最新"] != 0]
+    now = now.loc[now["最新"].abs().sort_values(ascending=False, kind="stable").index]
+    moves = tbl[tbl["变化"] != 0]                    # 已按 |变化| 排好
+    if top_n:
+        now, moves = now.head(top_n), moves.head(top_n)
+
+    def colour(t):                                    # 敞口（绝对值）变大 = 红，变小 = 蓝
+        a, b = abs(tbl.loc[t, "最新"]), abs(tbl.loc[t, "一周前"])
+        return ms.RED if a > b else ms.BLUE if a < b else ms.BASE
+    move_colour = {t: colour(t) for t in moves.index}
+    lead = list(moves.index[:highlight])
+
+    rows = max(len(now), len(moves), 1)
+    fig, (left, right) = plt.subplots(1, 2, figsize=(13, 0.32 * rows + 3.8))
+
+    caption = "All strategies combined, largest first"
+    if lead:
+        caption += f". Coloured: the {len(lead)} biggest movers this week"
+    ms.panel_title(left, "Largest net exposure now", caption)
+    if len(now):
+        _diverging(ms, left, now.index, now["最新"] / MN,
+                   [move_colour[t] if t in lead else ms.PLAIN for t in now.index],
+                   [move_colour[t] if t in lead else ms.INK for t in now.index])
+    else:
+        ms.empty(left, "No live exposure")
+
+    ms.panel_title(right, "Biggest moves this week",
+                   "Latest minus one week earlier. Red = exposure grew, blue = shrank")
+    if len(moves):
+        _diverging(ms, right, moves.index, moves["变化"] / MN,
+                   [move_colour[t] for t in moves.index], [move_colour[t] for t in moves.index])
+    else:
+        ms.empty(right, "No change this week")
+
+    for ax in (left, right):
+        ax.set_ylim(rows - 0.5, -0.5)                 # 两栏行距一致，最大的在最上面
+
+    if title is None:
+        if len(now) and len(moves):
+            big, mover = now.index[0], moves.index[0]
+            big_txt, move_txt = _m(ms, now.loc[big, "最新"]), _m(ms, moves.loc[mover, "变化"])
+            if big == mover:
+                title = f"{big} is the largest exposure ({big_txt}) after the week's biggest move ({move_txt})"
+            else:
+                title = f"{big} is the largest exposure ({big_txt}); {mover} moved most this week ({move_txt})"
+        elif len(now):
+            title = f"{now.index[0]} is the largest exposure; nothing changed this week"
+        else:
+            title = "No live FX forward exposure"
+
+    subtitle = (f"Net FX forward exposure by pair, USD millions, + = long the first currency"
+                f"  |  {cob_now:%Y-%m-%d} vs {cob_prior:%Y-%m-%d}")
+
+    stats = []
+    if len(now):
+        stats.append((f"Largest  {now.index[0]} {_m(ms, now['最新'].iloc[0])}", ms.INK))
+    if len(moves):
+        stats.append((f"Biggest move  {moves.index[0]} {_m(ms, moves['变化'].iloc[0])}",
+                      move_colour[moves.index[0]]))
+    g_now, g_prior = tbl["最新"].abs().sum(), tbl["一周前"].abs().sum()
+    stats.append((f"Gross  {_m(ms, g_now, signed=False)}  ({_m(ms, g_now - g_prior)} on the week)",
+                  ms.RED if g_now > g_prior else ms.BLUE if g_now < g_prior else ms.INK))
+
+    notes = []
+    if source:
+        notes.append(f"Source: {source}.")
+    notes.append("Exposure = live trades' first-currency notional in USD, Buy +, Sell " + ms.MINUS +
+                 ". Live: ValueDT after CobDate; NDFs also need FixingDT after CobDate. "
+                 "Gross = sum of the absolute pair exposures.")
+    if usd_rates:
+        notes.append("Cross pairs converted to USD at " +
+                     ", ".join(f"1 {k} = {v:g} USD" for k, v in usd_rates.items()) + ".")
+    if top_n:
+        notes.append(f"Showing the top {top_n} pairs in each panel.")
+    ms.finish(fig, title, subtitle, stats, notes)
+
+    if save_to:
+        fig.savefig(save_to)
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return tbl
+
+
+# ---------------------------------------------------------------- 样例数据
+#  AIMNr  Strategy           Type   Ticker     TradeDT       ValueDT       PS1  CCY1百万 StartRate 出现在
+SAMPLE = [
+    (72001, "HKD Directional", "DF",  "USD/HKD", "2026-02-11", "2027-02-11", "Buy",  50, 7.7650,  "both"),
+    (72002, "HKD Directional", "DF",  "USD/HKD", "2026-06-15", "2026-12-11", "Sell", 30, 7.7820,  "prior"),  # 本周到期
+    (72003, "HKD Directional", "DF",  "USD/HKD", "2026-09-01", "2027-03-01", "Buy",  20, 7.7710,  "both"),
+    (72004, "HKD Directional", "DF",  "USD/CNH", "2026-10-20", "2027-01-20", "Sell", 15, 7.0850,  "both"),
+    (72005, "CNH Directional", "DF",  "USD/CNH", "2026-07-10", "2027-01-12", "Buy",  40, 7.1020,  "both"),
+    (72006, "CNH Directional", "DF",  "USD/CNH", "2026-11-03", "2027-05-03", "Sell", 25, 7.0680,  "prior"),  # 本周提前平掉
+    (72007, "CNH Directional", "DF",  "USD/CNH", "2026-11-20", "2026-12-10", "Buy",  30, 7.0950,  "prior"),  # 本周到期
+    (72008, "CNH Directional", "DF",  "USD/CNH", "2026-12-01", "2027-06-01", "Sell", 10, 7.0420,  "both"),   # 本周改成 18
+    (72009, "Asia NDF",        "NDF", "USD/KRW", "2026-09-08", "2026-12-16", "Buy",  20, 1438.50, "both"),   # 12-14 已定价
+    (72010, "Asia NDF",        "NDF", "USD/KRW", "2026-10-01", "2027-04-01", "Sell", 15, 1452.00, "both"),
+    (72011, "Asia NDF",        "NDF", "USD/TWD", "2026-08-18", "2027-02-18", "Buy",  25, 31.62,   "both"),
+    (72012, "Asia NDF",        "NDF", "USD/INR", "2026-11-11", "2027-01-11", "Sell", 10, 89.40,   "both"),
+    (72013, "Asia NDF",        "NDF", "USD/TWD", "2026-09-08", "2026-12-10", "Sell", 12, 31.85,   "prior"),  # 一周前当天已定价
+    (72014, "G10 Hedge",       "DF",  "USD/JPY", "2026-09-15", "2027-03-15", "Sell", 30, 149.80,  "both"),
+    (72015, "G10 Hedge",       "DF",  "USD/SGD", "2026-10-05", "2027-01-05", "Buy",  12, 1.2930,  "both"),
+    (72016, "HUF Directional", "DF",  "EUR/HUF", "2026-10-14", "2027-04-14", "Sell", 20, 402.50,  "both"),   # 交叉盘
+    (72017, "XOF Hedge",       "DF",  "EUR/XOF", "2026-08-03", "2027-02-03", "Buy",  12, 655.957, "both"),   # 交叉盘
+    # 本周新做
+    (72101, "CNH Directional", "DF",  "USD/CNH", "2026-12-10", "2027-03-10", "Sell", 60, 7.0310,  "now"),
+    (72102, "CNH Directional", "DF",  "USD/CNH", "2026-12-14", "2027-06-14", "Sell", 35, 7.0150,  "now"),
+    (72103, "Asia NDF",        "NDF", "USD/KRW", "2026-12-11", "2027-03-11", "Buy",  25, 1446.00, "now"),
+    (72104, "Asia NDF",        "NDF", "USD/INR", "2026-12-09", "2027-02-09", "Buy",   8, 89.95,   "now"),
+    (72105, "G10 Hedge",       "DF",  "USD/JPY", "2026-12-11", "2027-03-15", "Buy",  10, 151.20,  "now"),
+    (72106, "HKD Directional", "DF",  "USD/HKD", "2026-12-14", "2027-06-14", "Buy",  25, 7.7600,  "now"),
+    (72107, "HKD Directional", "DF",  "USD/CNH", "2026-12-15", "2027-01-15", "Sell", 10, 7.0280,  "now"),
+    (72108, "HUF Directional", "DF",  "EUR/HUF", "2026-12-11", "2027-03-11", "Sell", 15, 398.20,  "now"),
+]
+SAMPLE_AMEND_NOW = {72008: 18}  # 最新快照里改了金额（USD 百万）
+SAMPLE_USD_RATES = {"EUR": 1.08}  # 编的：1 EUR = 1.08 USD
+COB_PRIOR, COB_NOW = "2026-12-08", "2026-12-15"
+
+
+def make_sample():
+    def row(t, cob, usd_mn):
+        aim, book, typ, tic, tdt, vdt, ps, _, rate, _ = t
+        ccy1, ccy2 = tic.split("/")
+        amt1 = usd_mn * MN
+        fix = (pd.Timestamp(vdt) - pd.offsets.BDay(2)).strftime("%Y-%m-%d") if typ == "NDF" else None
+        return [cob, book, typ, tic, tdt, vdt, fix, ps, ccy1, amt1,
+                "Sell" if ps == "Buy" else "Buy", ccy2, round(amt1 * rate, 2), rate, aim]
+
+    prior = [row(t, COB_PRIOR, t[7]) for t in SAMPLE if t[9] in ("both", "prior")]
+    now = [row(t, COB_NOW, SAMPLE_AMEND_NOW.get(t[0], t[7])) for t in SAMPLE if t[9] in ("both", "now")]
+    return pd.DataFrame(prior, columns=COLUMNS), pd.DataFrame(now, columns=COLUMNS)
+
+
+if __name__ == "__main__":
+    matplotlib.use("Agg")
+    out = Path(__file__).resolve().parent
+    prior, now = make_sample()
+    prior.to_csv(out / "sample_trades_20261208.csv", index=False)
+    now.to_csv(out / "sample_trades_20261215.csv", index=False)
+
+    tbl = net_exposure_change(prior, now, SAMPLE_USD_RATES)
+    top = tbl.index[0]
+    trades, cats = explain_change(prior, now, top, SAMPLE_USD_RATES)
+    assert abs(cats.sum() - tbl.loc[top, "变化"]) < 1e-6, "拆解加总不等于总变化"
+
+    pd.set_option("display.width", 200)
+    print("== 各货币对净敞口（USD 百万）==")
+    print((tbl / MN).round(1).to_string())
+    print(f"\n== {top} 按类别 ==")
+    print((cats / MN).round(1).to_string())
+    print(f"\n== {top} 按 book ==")
+    print((trades.groupby("Strategy")["变化"].sum() / MN).round(1).to_string())
+    print(f"\n== {top} 逐笔 ==")
+    t = trades.copy()
+    for c in ["ExpUSD_前", "ExpUSD_后", "变化"]:
+        t[c] = (t[c] / MN).round(1)
+    for c in ["TradeDT", "ValueDT", "FixingDT"]:
+        t[c] = t[c].dt.strftime("%Y-%m-%d").fillna("—")
+    print(t.to_string())
+
+    exposure_dashboard(latest=now, week_ago=prior, usd_rates=SAMPLE_USD_RATES,
+                       source="made-up sample data", save_to=out / "fx_exposure.png", show=False)
+    print(f"\n图: {out / 'fx_exposure.png'}")
+    plot_change(tbl, top, cats, out / "weekly_exposure_change.png")
+    print(f"\n图: {out / 'weekly_exposure_change.png'}")
