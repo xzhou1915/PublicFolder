@@ -108,6 +108,40 @@ def region_exposure(df: pd.DataFrame, region_map, usd_rates=None):
     return t.loc[:, t.ne(0).any()], unmapped
 
 
+BUCKETS = ["spot–6M", "6M–1Y", "1Y+"]
+BP = 1e-4
+
+
+def dv01_by_currency(df: pd.DataFrame, usd_rates=None):
+    """每种货币按期限段的 DV01（USD / bp），只算存活交易，所有账户合在一起。
+
+    约定：DV01 = 该货币利率整体上升 1bp 时的盈亏。收到的货币是 rec（负），付出的货币是 pay（正）。
+    近似：USD 名义 × 剩余年限 × 1bp，不贴现；剩余年限从 CobDate 算到 ValueDT，NDF 算到 FixingDT。
+    期限段：6 个月以内（含）、6 个月到 1 年（含）、1 年以上。
+
+    返回 (表: 货币 × [spot–6M, 6M–1Y, 1Y+, Total]，按 |Total| 从大到小; 逐腿明细)
+    """
+    d = trade_exposure(df, usd_rates)
+    d = d[d["Alive"]].copy()
+    is_ndf = d["Type"].str.upper().eq("NDF")
+    end = d["FixingDT"].where(is_ndf, d["ValueDT"])
+    d["Years"] = (end - d["CobDate"]).dt.days / 365.0
+    six = d["CobDate"] + pd.DateOffset(months=6)
+    twelve = d["CobDate"] + pd.DateOffset(months=12)
+    d["Bucket"] = np.select([end <= six, end <= twelve], BUCKETS[:2], BUCKETS[2])
+    leg = d["ExpUSD"] * d["Years"] * BP          # ExpUSD 带符号：买 CCY1 为正
+    keep = ["AIMNr", "Strategy", "Ticker", "Bucket", "Years"]
+    legs = pd.concat([d[keep].assign(CCY=d["CCY1"], DV01=-leg),     # 买入的货币 = rec = 负
+                      d[keep].assign(CCY=d["CCY2"], DV01=leg)],     # 卖出的货币 = pay = 正
+                     ignore_index=True)
+    t = legs.pivot_table(index="CCY", columns="Bucket", values="DV01", aggfunc="sum", fill_value=0.0)
+    t = t.reindex(columns=BUCKETS, fill_value=0.0)
+    t["Total"] = t.sum(axis=1)
+    t = t.loc[t["Total"].abs().sort_values(ascending=False, kind="stable").index]
+    t.index.name, t.columns.name = "CCY", None
+    return t, legs
+
+
 def explain_change(prior: pd.DataFrame, now: pd.DataFrame, ticker: str, usd_rates=None):
     """把一个货币对的变化拆到每笔交易和每个类别。返回 (逐笔表, 类别汇总)。"""
     keep = ["AIMNr", "Strategy", "Type", "Ticker", "TradeDT", "ValueDT", "FixingDT",
@@ -442,6 +476,104 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, min_ex
     return tbl
 
 
+# ---------------------------------------------------------------- DV01 表格图（mystyle 风格）
+def _k(ms, v):
+    """USD -> '−10.0k'；接近 0 写 '–'。"""
+    return "–" if abs(v) < 0.5 else ms.num(v / 1e3, "k", signed=True, decimals=1)
+
+
+def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_dv01.png", show=True):
+    """左：每种货币分期限段的 DV01 表；右：合计 DV01 的横条。返回 DV01 表（USD / bp）。
+
+    约定：利率上升 1bp 时的盈亏，rec 为负、pay 为正。算法见 dv01_by_currency。
+    """
+    ms = _mystyle()
+    ms.use()
+    t, legs = dv01_by_currency(latest, usd_rates)
+    cob = pd.to_datetime(latest["CobDate"]).max()
+    n = max(len(t), 1)
+    fig, (tab, bar) = plt.subplots(1, 2, figsize=(13, 0.42 * n + 3.6), sharey=True,
+                                   gridspec_kw={"width_ratios": [1.25, 1]})
+    tab.set_ylim(n - 0.5, -1.1)                       # 第 -1 行放表头
+    head_y = -0.8
+
+    # 左：表格
+    tab.set_xlim(0, 1)
+    tab.axis("off")
+    cols = [("Currency", 0.02, "left")] + [(b, x, "right") for b, x in zip(BUCKETS, (0.42, 0.62, 0.81))] \
+        + [("Total", 0.99, "right")]
+    for name, x, ha in cols:
+        tab.text(x, head_y, name, ha=ha, va="center", fontsize=9.5, fontweight="bold", color=ms.MUTED)
+    for i, (ccy, row) in enumerate(t.iterrows()):
+        tab.text(0.02, i, ccy, ha="left", va="center", fontsize=10.5, color=ms.INK)
+        for b, x in zip(BUCKETS, (0.42, 0.62, 0.81)):
+            txt = _k(ms, row[b])
+            tab.text(x, i, txt, ha="right", va="center", fontsize=10,
+                     color=ms.MUTED if txt == "–" else ms.INK)
+        tab.text(0.99, i, _k(ms, row["Total"]), ha="right", va="center", fontsize=10.5,
+                 fontweight="bold", color=ms.INK)
+
+    # 右：合计的横条，负 = rec 在左，正 = pay 在右
+    if len(t):
+        bar.barh(range(len(t)), t["Total"] / 1e3, color=ms.BASE, height=0.6)
+        reach = max(t["Total"].abs().max() / 1e3, 1e-9) * 1.15
+        bar.set_xlim(-reach, reach)
+    bar.axvline(0, color="#9a9a9a", linewidth=0.8)
+    ms.hide_value_axis(bar)
+    bar.spines["left"].set_visible(False)
+    bar.tick_params(axis="y", left=False, labelleft=False)
+    bar.text(0.0, head_y, "← rec", transform=bar.get_yaxis_transform(), ha="left", va="center",
+             fontsize=9.5, fontweight="bold", color=ms.MUTED)
+    bar.text(1.0, head_y, "pay →", transform=bar.get_yaxis_transform(), ha="right", va="center",
+             fontsize=9.5, fontweight="bold", color=ms.MUTED)
+
+    for ax in (tab, bar):                             # 表头下一条线，各行之间淡线
+        ax.axhline(-0.5, color=(0, 0, 0, 0.3), linewidth=0.8)
+        for i in range(n):
+            ax.axhline(i + 0.5, color=(0, 0, 0, 0.08), linewidth=0.8)
+
+    if title is None and len(t):
+        ccy = t.index[0]
+        total = t["Total"].iloc[0]
+        side = "receiving" if total < 0 else "paying"
+        bucket = t.loc[ccy, BUCKETS].abs().idxmax()
+        title = f"Largest rate risk is {side} {ccy} rates, {abs(total) / 1e3:,.1f}k per bp, mostly {bucket}"
+    elif title is None:
+        title = "No live FX forward rate risk"
+    subtitle = (f"FX forward DV01 by currency and tenor, USD per bp, as of {cob:%Y-%m-%d}. "
+                f"Negative = rec, positive = pay")
+
+    stats = []
+    if len(t):
+        ccy, total = t.index[0], t["Total"].iloc[0]
+        stats.append((f"Largest  {ccy} {_k(ms, total)} ({'rec' if total < 0 else 'pay'})", ms.INK))
+        if "USD" in t.index and ccy != "USD":
+            usd = t.loc["USD", "Total"]
+            stats.append((f"USD  {_k(ms, usd)} ({'rec' if usd < 0 else 'pay'})", ms.INK))
+        beyond = legs.loc[legs["Bucket"] == "1Y+", "AIMNr"].nunique()
+        stats.append((f"Beyond 1Y  {beyond} trade{'s' if beyond != 1 else ''}", ms.INK))
+
+    notes = []
+    if source:
+        notes.append(f"Source: {source}.")
+    notes.append("DV01 = P&L for a +1bp parallel move in that currency's rates. Approximation: USD notional "
+                 "× years to ValueDT (NDFs: FixingDT) × 1bp, no discounting.")
+    notes.append("Each forward has two legs: the currency bought is rec, the currency sold is pay. "
+                 "Buckets: up to 6M, 6M to 1Y, beyond 1Y. Live trades, all strategies combined.")
+    if usd_rates:
+        notes.append("Cross pairs converted to USD at " +
+                     ", ".join(f"1 {k} = {v:g} USD" for k, v in usd_rates.items()) + ".")
+    ms.finish(fig, title, subtitle, stats, notes)
+
+    if save_to:
+        fig.savefig(save_to)
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return t
+
+
 # ---------------------------------------------------------------- 样例数据
 #  AIMNr  Strategy           Type   Ticker     TradeDT       ValueDT       PS1  CCY1百万 StartRate 出现在
 SAMPLE = [
@@ -463,6 +595,13 @@ SAMPLE = [
     (72016, "HUF Directional", "DF",  "EUR/HUF", "2026-10-14", "2027-04-14", "Sell", 20, 402.50,  "both"),   # 交叉盘
     (72017, "XOF Hedge",       "DF",  "EUR/XOF", "2026-08-03", "2027-02-03", "Buy",  12, 655.957, "both"),   # 交叉盘
     (72018, "LATAM Macro",     "DF",  "USD/HKD", "2026-11-04", "2027-05-04", "Sell", 15, 7.7710,  "both"),   # 和 HKD 账户方向相反
+    # FX swap：近端和远端方向相反、金额相同，汇率敞口抵消，但利率风险（DV01）不抵消
+    (72201, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-01-15", "Buy",  100, 7.7700, "both"),   # 近端 1M
+    (72202, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-12-15", "Sell", 100, 7.7350, "both"),   # 远端 1Y
+    (72203, "CNH Directional", "DF",  "USD/CNH", "2026-11-25", "2027-03-15", "Sell",  50, 7.0600, "both"),   # 近端 3M
+    (72204, "CNH Directional", "DF",  "USD/CNH", "2026-11-25", "2028-06-15", "Buy",   50, 6.9100, "both"),   # 远端 18M
+    (72205, "HUF Directional", "DF",  "EUR/HUF", "2026-11-18", "2027-02-15", "Buy",   20, 401.00, "both"),   # 近端 2M
+    (72206, "HUF Directional", "DF",  "EUR/HUF", "2026-11-18", "2028-12-15", "Sell",  20, 420.50, "both"),   # 远端 2Y
     # 本周新做
     (72101, "CNH Directional", "DF",  "USD/CNH", "2026-12-10", "2027-03-10", "Sell", 60, 7.0310,  "now"),
     (72102, "CNH Directional", "DF",  "USD/CNH", "2026-12-14", "2027-06-14", "Sell", 35, 7.0150,  "now"),
@@ -536,5 +675,11 @@ if __name__ == "__main__":
     print("\n== 最新净敞口按地区（USD 百万）==")
     print((by_region.filter(like="最新") / MN).round(1).to_string())
     print(f"图: {out / 'fx_exposure_by_region.png'}")
+
+    dv = dv01_dashboard(now, usd_rates=SAMPLE_USD_RATES, source="made-up sample data",
+                        save_to=out / "fx_dv01.png", show=False)
+    print("\n== DV01（USD / bp，rec 为负）==")
+    print(dv.round(0).to_string())
+    print(f"图: {out / 'fx_dv01.png'}")
     plot_change(tbl, top, cats, out / "weekly_exposure_change.png")
     print(f"\n图: {out / 'weekly_exposure_change.png'}")
