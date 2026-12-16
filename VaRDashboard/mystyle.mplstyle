@@ -1,0 +1,44 @@
+# Personal chart style: light theme for work.
+# Colours are hex without '#', because '#' starts a comment in this file.
+# Named colours and the header/footer layout live in mystyle.py.
+
+figure.facecolor: white
+figure.figsize: 10, 5.6
+savefig.dpi: 200
+savefig.facecolor: white
+savefig.bbox: tight
+savefig.pad_inches: 0.3
+
+font.family: sans-serif
+font.sans-serif: Arial, Helvetica, DejaVu Sans
+font.size: 10
+text.color: 1f1f1f
+
+axes.facecolor: white
+axes.edgecolor: 9a9a9a
+axes.linewidth: 0.8
+axes.spines.top: False
+axes.spines.right: False
+axes.titlelocation: left
+axes.titlesize: 12.5
+axes.titleweight: bold
+axes.titlepad: 10
+axes.labelcolor: 6b6b6b
+axes.labelsize: 9
+axes.grid: True
+axes.axisbelow: True
+axes.prop_cycle: cycler('color', ['5f7488', 'e6820e', 'b9c3cd', 'd1362f', '2b7bcb'])
+
+grid.color: e8e8e8
+grid.linewidth: 0.8
+
+xtick.major.size: 0
+ytick.major.size: 0
+xtick.labelcolor: 6b6b6b
+ytick.labelcolor: 1f1f1f
+xtick.labelsize: 9
+ytick.labelsize: 10
+
+legend.frameon: False
+legend.fontsize: 9
+lines.linewidth: 1.8
