@@ -142,6 +142,37 @@ def dv01_by_currency(df: pd.DataFrame, usd_rates=None):
     return t, legs
 
 
+def currency_exposure(df: pd.DataFrame, usd_rates=None, region_map=None):
+    """各货币的最新净敞口（USD），正 = 多该货币。只算存活交易，所有账户合在一起。
+
+    每笔远期拆成两条腿：买入的货币 +USD 名义，卖出的货币 −USD 名义。
+    例：多 USD/TRY 2,000 万 = USD +20m、TRY −20m；EUR/HUF 拆成 EUR 和 HUF 两行。
+    传了 region_map 就按每笔交易的 Strategy 拆到地区。
+
+    返回 (表: 货币 × [Net, 各地区...], 有敞口却没在映射里的 Strategy 列表)
+    """
+    d = trade_exposure(df, usd_rates)
+    d = d[d["Alive"]]
+    legs = pd.concat([d.assign(CCY=d["CCY1"], Pos=d["ExpUSD"]),       # 基础货币：买入为正
+                      d.assign(CCY=d["CCY2"], Pos=-d["ExpUSD"])],     # 报价货币：方向相反
+                     ignore_index=True)
+    unmapped = []
+    if region_map is None:
+        t = legs.groupby("CCY")["Pos"].sum().to_frame("Net")
+    else:
+        regions, by_strategy = load_region_map(region_map)
+        name = legs["Strategy"].astype(str).str.strip()
+        legs["Region"] = name.map(by_strategy).fillna("Other")
+        unmapped = sorted(name[legs["Region"].eq("Other") & legs["Pos"].ne(0)].unique())
+        t = legs.pivot_table(index="CCY", columns="Region", values="Pos", aggfunc="sum", fill_value=0.0)
+        order = [r for r in regions if r in t.columns] + (["Other"] if "Other" in t.columns else [])
+        t = t[order]
+        t = t.loc[:, t.ne(0).any()]
+        t.insert(0, "Net", t.sum(axis=1))
+    t.columns.name = None
+    return t, unmapped
+
+
 def explain_change(prior: pd.DataFrame, now: pd.DataFrame, ticker: str, usd_rates=None):
     """把一个货币对的变化拆到每笔交易和每个类别。返回 (逐笔表, 类别汇总)。"""
     keep = ["AIMNr", "Strategy", "Type", "Ticker", "TradeDT", "ValueDT", "FixingDT",
@@ -293,8 +324,8 @@ def _text_on(colour):
     return "#1f1f1f" if 0.299 * r + 0.587 * g + 0.114 * b > 0.6 else "white"
 
 
-def _stacked(ms, ax, rows, regions, region_colour):
-    """按地区分段的横条：正的段往右叠，负的段往左叠；黑色短竖线标净值。"""
+def _stacked(ms, ax, rows, regions, region_colour, legend=True, ticks=True):
+    """按地区分段的横条：正的段往右叠，负的段往左叠；黑色短竖线标净值。没有敞口的行写 '–'。"""
     segs, ends, reach = [], [], 1e-9
     for yy, (_, row) in enumerate(rows.iterrows()):
         pos = neg = 0.0
@@ -310,12 +341,18 @@ def _stacked(ms, ax, rows, regions, region_colour):
         reach = max(reach, pos, -neg)
     reach *= 1.4
     ax.set_xlim(-reach, reach)
-    for yy, start, v, r in segs:                          # 段够宽才写数字
-        if abs(v) >= 0.16 * reach:
+    inner_net = {yy: net for yy, pos, neg, net in ends if pos > 0 and neg < 0}   # 净值竖线落在条中间的行
+    for yy, start, v, r in segs:                          # 段够宽、且不和条中间的净值竖线重叠才写数字
+        clash = yy in inner_net and abs(inner_net[yy] - (start + v / 2)) < 0.1 * reach
+        if abs(v) >= 0.16 * reach and not clash:
             ax.text(start + v / 2, yy, _m(ms, v * MN), ha="center", va="center",
                     fontsize=8.5, color=_text_on(region_colour[r]), fontweight="bold")
     for yy, pos, neg, net in ends:
-        ax.plot([net, net], [yy - 0.46, yy + 0.46], color=ms.INK, linewidth=2, solid_capstyle="butt")
+        if pos == 0 and neg == 0:
+            ax.text(0, yy, "  no forward exposure", ha="left", va="center", fontsize=8.5, color=ms.MUTED)
+            continue
+        if ticks:
+            ax.plot([net, net], [yy - 0.46, yy + 0.46], color=ms.INK, linewidth=2, solid_capstyle="butt")
         mixed = pos > 0 and neg < 0
         text = ("net " if mixed else "") + _m(ms, net * MN)
         ax.text(pos if net >= 0 else neg, yy, f" {text} ", va="center",
@@ -326,6 +363,8 @@ def _stacked(ms, ax, rows, regions, region_colour):
     ms.hide_value_axis(ax)
     ax.spines["left"].set_visible(False)
     shown = [r for r in regions if rows[f"最新_{r}"].ne(0).any()]
+    if not legend:
+        return
     ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=region_colour[r]) for r in shown],
               labels=shown, loc="lower left", bbox_to_anchor=(0, 1), borderaxespad=0.2,
               ncol=max(len(shown), 1), frameon=False,
