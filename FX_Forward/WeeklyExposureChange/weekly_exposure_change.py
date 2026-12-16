@@ -293,8 +293,8 @@ def _stacked(ms, ax, rows, regions, region_colour):
     ax.spines["left"].set_visible(False)
     shown = [r for r in regions if rows[f"最新_{r}"].ne(0).any()]
     ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=region_colour[r]) for r in shown],
-              labels=shown, loc="upper left", bbox_to_anchor=(0, 0), ncol=max(len(shown), 1),
-              frameon=False,
+              labels=shown, loc="lower left", bbox_to_anchor=(0, 1), borderaxespad=0.2,
+              ncol=max(len(shown), 1), frameon=False,
               fontsize=9, handlelength=1.2, columnspacing=1.2)
 
 
@@ -350,6 +350,12 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, min_ex
 
     rows = max(len(now), len(moves), 1)
     fig, (left, right) = plt.subplots(1, 2, figsize=(13, 0.32 * rows + 3.8))
+    room = 18 if regions else 0                       # 地区图例放在说明文字下面、条形上面
+
+    def head(ax, title, caption):
+        ax.set_title(title, pad=26 + room)
+        ax.annotate(caption, xy=(0, 1), xycoords="axes fraction", xytext=(0, 9 + room),
+                    textcoords="offset points", ha="left", va="bottom", fontsize=9.5, color=ms.MUTED)
 
     caption = f"{exp_cut} or more either way, all strategies combined" if min_exposure else \
         "All strategies combined, largest first"
@@ -357,7 +363,7 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, min_ex
         caption += ". Split by region; black tick = net position"
     elif lead:
         caption += f". Coloured: the {len(lead)} biggest movers this week"
-    ms.panel_title(left, "Largest net exposure now", caption)
+    head(left, "Largest net exposure now", caption)
     if len(now) and regions:
         _stacked(ms, left, now, regions, region_colour)
     elif len(now):
@@ -367,7 +373,7 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, min_ex
     else:
         ms.empty(left, f"No pair with net exposure of {exp_cut} or more")
 
-    ms.panel_title(right, "Biggest moves this week",
+    head(right, "Biggest moves this week",
                    (f"Change of {move_cut} or more either way. " if min_move else "Latest minus one week earlier. ")
                    + "Red = exposure grew, blue = shrank")
     if len(moves):
