@@ -112,12 +112,17 @@ BUCKETS = ["spot–6M", "6M–1Y", "1Y+"]
 BP = 1e-4
 
 
-def dv01_by_currency(df: pd.DataFrame, usd_rates=None):
+DV01_TICKER_CCY = {"BRF"}   # DV01 里按 Ticker 单列的货币：USD/BRF 记账时 CCY2 写成 BRL，但利率风险要和 BRL 分开看
+
+
+def dv01_by_currency(df: pd.DataFrame, usd_rates=None, ticker_ccy=None):
     """每种货币按期限段的 DV01（USD / bp），只算存活交易，所有账户合在一起。
 
     约定：DV01 = 该货币利率整体上升 1bp 时的盈亏。收到的货币是 rec（负），付出的货币是 pay（正）。
     近似：USD 名义 × 剩余年限 × 1bp，不贴现；剩余年限从 CobDate 算到 ValueDT，NDF 算到 FixingDT。
     期限段：6 个月以内（含）、6 个月到 1 年（含）、1 年以上。
+    ticker_ccy 里的货币（默认 DV01_TICKER_CCY = {"BRF"}）按 Ticker 记：USD/BRF 的那条腿记为 BRF，
+    即使 CCY2 列写的是 BRL。传 set() 就完全按 CCY1/CCY2 列。
 
     返回 (表: 货币 × [spot–6M, 6M–1Y, 1Y+, Total]，按 |Total| 从大到小; 逐腿明细)
     """
@@ -130,9 +135,13 @@ def dv01_by_currency(df: pd.DataFrame, usd_rates=None):
     twelve = d["CobDate"] + pd.DateOffset(months=12)
     d["Bucket"] = np.select([end <= six, end <= twelve], BUCKETS[:2], BUCKETS[2])
     leg = d["ExpUSD"] * d["Years"] * BP          # ExpUSD 带符号：买 CCY1 为正
+    split = DV01_TICKER_CCY if ticker_ccy is None else set(ticker_ccy)
+    parts = d["Ticker"].astype(str).str.split("/", n=1, expand=True).reindex(columns=[0, 1])
+    ccy1 = parts[0].where(parts[0].isin(split), d["CCY1"])        # Ticker 里是 BRF 就记 BRF，否则用 CCY 列
+    ccy2 = parts[1].where(parts[1].isin(split), d["CCY2"])
     keep = ["AIMNr", "Strategy", "Ticker", "Bucket", "Years"]
-    legs = pd.concat([d[keep].assign(CCY=d["CCY1"], DV01=-leg),     # 买入的货币 = rec = 负
-                      d[keep].assign(CCY=d["CCY2"], DV01=leg)],     # 卖出的货币 = pay = 正
+    legs = pd.concat([d[keep].assign(CCY=ccy1, DV01=-leg),         # 买入的货币 = rec = 负
+                      d[keep].assign(CCY=ccy2, DV01=leg)],         # 卖出的货币 = pay = 正
                      ignore_index=True)
     t = legs.pivot_table(index="CCY", columns="Bucket", values="DV01", aggfunc="sum", fill_value=0.0)
     t = t.reindex(columns=BUCKETS, fill_value=0.0)
@@ -526,15 +535,21 @@ def _k(ms, v):
     return "–" if abs(v) < 0.5 else ms.num(v / 1e3, "k", signed=True, decimals=1)
 
 
-def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_dv01.png", show=True):
-    """左：每种货币分期限段的 DV01 表；右：合计 DV01 的横条。返回 DV01 表（USD / bp）。
+def dv01_dashboard(latest, usd_rates=None, ticker_ccy=None, min_dv01=5000, title=None, source=None,
+                   save_to="fx_dv01.png", show=True):
+    """左：每种货币分期限段的 DV01 表；右：合计 DV01 的横条。返回完整的 DV01 表（USD / bp）。
 
     约定：利率上升 1bp 时的盈亏，rec 为负、pay 为正。算法见 dv01_by_currency。
+    min_dv01  只画合计 DV01 绝对值至少这么多 USD/bp 的货币（默认 5k；0 = 全画）。返回的表不受影响。
     """
     ms = _mystyle()
     ms.use()
-    t, legs = dv01_by_currency(latest, usd_rates)
+    t, legs = dv01_by_currency(latest, usd_rates, ticker_ccy)
     cob = pd.to_datetime(latest["CobDate"]).max()
+    split = sorted(set(t.index) & (DV01_TICKER_CCY if ticker_ccy is None else set(ticker_ccy)))
+    full, t = t, t[t["Total"].abs() >= min_dv01]          # t = 画出来的行；full = 全部
+    split = [c for c in split if c in t.index]            # 脚注只解释画出来的行
+    cut = ms.num(min_dv01 / 1e3, "k", decimals=0 if min_dv01 % 1000 == 0 else 1)
     n = max(len(t), 1)
     fig, (tab, bar) = plt.subplots(1, 2, figsize=(13, 0.42 * n + 3.6), sharey=True,
                                    gridspec_kw={"width_ratios": [1.25, 1]})
@@ -557,6 +572,10 @@ def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_
         tab.text(0.99, i, _k(ms, row["Total"]), ha="right", va="center", fontsize=10.5,
                  fontweight="bold", color=ms.INK)
 
+    if not len(t):
+        tab.text(0.5, 0, f"No currency with total DV01 of {cut} or more", ha="center", va="center",
+                 fontsize=11, color=ms.MUTED)
+
     # 右：合计的横条，负 = rec 在左，正 = pay 在右
     if len(t):
         bar.barh(range(len(t)), t["Total"] / 1e3, color=ms.BASE, height=0.6)
@@ -576,23 +595,24 @@ def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_
         for i in range(n):
             ax.axhline(i + 0.5, color=(0, 0, 0, 0.08), linewidth=0.8)
 
-    if title is None and len(t):
-        ccy = t.index[0]
-        total = t["Total"].iloc[0]
+    if title is None and len(full):
+        ccy = full.index[0]
+        total = full["Total"].iloc[0]
         side = "receiving" if total < 0 else "paying"
-        bucket = t.loc[ccy, BUCKETS].abs().idxmax()
+        bucket = full.loc[ccy, BUCKETS].abs().idxmax()
         title = f"Largest rate risk is {side} {ccy} rates, {abs(total) / 1e3:,.1f}k per bp, mostly {bucket}"
     elif title is None:
         title = "No live FX forward rate risk"
-    subtitle = (f"FX forward DV01 by currency and tenor, USD per bp, as of {cob:%Y-%m-%d}. "
-                f"Negative = rec, positive = pay")
+    subtitle = (f"FX forward DV01 by currency and tenor, USD per bp, as of {cob:%Y-%m-%d}"
+                + (f"; currencies with a total of {cut} or more either way" if min_dv01 else "")
+                + ". Negative = rec, positive = pay")
 
     stats = []
-    if len(t):
-        ccy, total = t.index[0], t["Total"].iloc[0]
+    if len(full):
+        ccy, total = full.index[0], full["Total"].iloc[0]
         stats.append((f"Largest  {ccy} {_k(ms, total)} ({'rec' if total < 0 else 'pay'})", ms.INK))
-        if "USD" in t.index and ccy != "USD":
-            usd = t.loc["USD", "Total"]
+        if "USD" in full.index and ccy != "USD":
+            usd = full.loc["USD", "Total"]
             stats.append((f"USD  {_k(ms, usd)} ({'rec' if usd < 0 else 'pay'})", ms.INK))
         beyond = legs.loc[legs["Bucket"] == "1Y+", "AIMNr"].nunique()
         stats.append((f"Beyond 1Y  {beyond} trade{'s' if beyond != 1 else ''}", ms.INK))
@@ -600,10 +620,15 @@ def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_
     notes = []
     if source:
         notes.append(f"Source: {source}.")
+    if len(full) > len(t):
+        notes.append(f"Leaves out {len(full) - len(t)} currencies with total DV01 under {cut} either way.")
     notes.append("DV01 = P&L for a +1bp parallel move in that currency's rates. Approximation: USD notional "
                  "× years to ValueDT (NDFs: FixingDT) × 1bp, no discounting.")
     notes.append("Each forward has two legs: the currency bought is rec, the currency sold is pay. "
                  "Buckets: up to 6M, 6M to 1Y, beyond 1Y. Live trades, all strategies combined.")
+    if split:
+        notes.append("; ".join(f"{c} = trades with {c} in the ticker, shown apart even where the currency "
+                               f"column says otherwise" for c in split) + ".")
     if usd_rates:
         notes.append("Cross pairs converted to USD at " +
                      ", ".join(f"1 {k} = {v:g} USD" for k, v in usd_rates.items()) + ".")
@@ -615,7 +640,7 @@ def dv01_dashboard(latest, usd_rates=None, title=None, source=None, save_to="fx_
         plt.show()
     else:
         plt.close(fig)
-    return t
+    return full                                       # 完整的表，包括没画出来的货币
 
 
 # ---------------------------------------------------------------- 样例数据
@@ -640,7 +665,8 @@ SAMPLE = [
     (72017, "XOF Hedge",       "DF",  "EUR/XOF", "2026-08-03", "2027-02-03", "Buy",  12, 655.957, "both"),   # 交叉盘
     (72018, "LATAM Macro",     "DF",  "USD/HKD", "2026-11-04", "2027-05-04", "Sell", 15, 7.7710,  "both"),   # 和 HKD 账户方向相反
     (72019, "CNH Directional", "NDF", "USD/CNY", "2026-11-10", "2027-02-10", "Sell", 30, 7.0500,  "both"),   # 按货币汇总时并入 CNH
-    (72020, "LATAM Macro",     "NDF", "USD/BRF", "2026-11-20", "2027-01-20", "Buy",  18, 5.4200,  "both"),   # 按货币汇总时并入 BRL
+    (72020, "LATAM Macro",     "NDF", "USD/BRF", "2026-11-20", "2027-01-20", "Buy",  18, 5.4200,  "both"),   # CCY2 记成 BRL；DV01 单列 BRF
+    (72021, "LATAM Macro",     "NDF", "USD/BRL", "2026-12-01", "2027-06-01", "Sell", 12, 5.4700,  "both"),
     # FX swap：近端和远端方向相反、金额相同，汇率敞口抵消，但利率风险（DV01）不抵消
     (72201, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-01-15", "Buy",  100, 7.7700, "both"),   # 近端 1M
     (72202, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-12-15", "Sell", 100, 7.7350, "both"),   # 远端 1Y
@@ -660,6 +686,7 @@ SAMPLE = [
 ]
 SAMPLE_AMEND_NOW = {72008: 18}  # 最新快照里改了金额（USD 百万）
 SAMPLE_USD_RATES = {"EUR": 1.08}  # 编的：1 EUR = 1.08 USD
+SAMPLE_BOOKED_CCY = {"BRF": "BRL"}  # 真实数据里 USD/BRF 的 CCY2 列写的是 BRL
 SAMPLE_REGION_MAP = {               # 编的；XOF Hedge 故意不放，会归到 Other
     "SG": ["CNH Directional", "Asia NDF"],
     "CH": ["HKD Directional", "G10 Hedge", "HUF Directional"],
@@ -671,7 +698,7 @@ COB_PRIOR, COB_NOW = "2026-12-08", "2026-12-15"
 def make_sample():
     def row(t, cob, usd_mn):
         aim, book, typ, tic, tdt, vdt, ps, _, rate, _ = t
-        ccy1, ccy2 = tic.split("/")
+        ccy1, ccy2 = (SAMPLE_BOOKED_CCY.get(c, c) for c in tic.split("/"))   # 像真实数据：USD/BRF 记成 BRL
         amt1 = usd_mn * MN
         fix = (pd.Timestamp(vdt) - pd.offsets.BDay(2)).strftime("%Y-%m-%d") if typ == "NDF" else None
         return [cob, book, typ, tic, tdt, vdt, fix, ps, ccy1, amt1,
