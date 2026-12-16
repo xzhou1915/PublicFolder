@@ -142,12 +142,16 @@ def dv01_by_currency(df: pd.DataFrame, usd_rates=None):
     return t, legs
 
 
-def currency_exposure(df: pd.DataFrame, usd_rates=None, region_map=None):
+CCY_ALIAS = {"CNY": "CNH", "BRF": "BRL"}   # 按货币汇总敞口时并到一起：在岸人民币并入 CNH，BRF 并入 BRL
+
+
+def currency_exposure(df: pd.DataFrame, usd_rates=None, region_map=None, ccy_alias=None):
     """各货币的最新净敞口（USD），正 = 多该货币。只算存活交易，所有账户合在一起。
 
     每笔远期拆成两条腿：买入的货币 +USD 名义，卖出的货币 −USD 名义。
     例：多 USD/TRY 2,000 万 = USD +20m、TRY −20m；EUR/HUF 拆成 EUR 和 HUF 两行。
     传了 region_map 就按每笔交易的 Strategy 拆到地区。
+    ccy_alias 把几种货币并成一行，默认 CCY_ALIAS（CNY → CNH，BRF → BRL）；传 {} 就不合并。
 
     返回 (表: 货币 × [Net, 各地区...], 有敞口却没在映射里的 Strategy 列表)
     """
@@ -156,6 +160,7 @@ def currency_exposure(df: pd.DataFrame, usd_rates=None, region_map=None):
     legs = pd.concat([d.assign(CCY=d["CCY1"], Pos=d["ExpUSD"]),       # 基础货币：买入为正
                       d.assign(CCY=d["CCY2"], Pos=-d["ExpUSD"])],     # 报价货币：方向相反
                      ignore_index=True)
+    legs["CCY"] = legs["CCY"].replace(CCY_ALIAS if ccy_alias is None else ccy_alias)
     unmapped = []
     if region_map is None:
         t = legs.groupby("CCY")["Pos"].sum().to_frame("Net")
@@ -634,6 +639,8 @@ SAMPLE = [
     (72016, "HUF Directional", "DF",  "EUR/HUF", "2026-10-14", "2027-04-14", "Sell", 20, 402.50,  "both"),   # 交叉盘
     (72017, "XOF Hedge",       "DF",  "EUR/XOF", "2026-08-03", "2027-02-03", "Buy",  12, 655.957, "both"),   # 交叉盘
     (72018, "LATAM Macro",     "DF",  "USD/HKD", "2026-11-04", "2027-05-04", "Sell", 15, 7.7710,  "both"),   # 和 HKD 账户方向相反
+    (72019, "CNH Directional", "NDF", "USD/CNY", "2026-11-10", "2027-02-10", "Sell", 30, 7.0500,  "both"),   # 按货币汇总时并入 CNH
+    (72020, "LATAM Macro",     "NDF", "USD/BRF", "2026-11-20", "2027-01-20", "Buy",  18, 5.4200,  "both"),   # 按货币汇总时并入 BRL
     # FX swap：近端和远端方向相反、金额相同，汇率敞口抵消，但利率风险（DV01）不抵消
     (72201, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-01-15", "Buy",  100, 7.7700, "both"),   # 近端 1M
     (72202, "HKD Directional", "DF",  "USD/HKD", "2026-12-01", "2027-12-15", "Sell", 100, 7.7350, "both"),   # 远端 1Y

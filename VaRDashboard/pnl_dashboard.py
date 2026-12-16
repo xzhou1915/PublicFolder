@@ -47,8 +47,8 @@ def _fwd_module():
     return weekly_exposure_change
 
 
-def plot_pnl_change(df, fwd=None, usd_rates=None, region_map=None, min_change=100_000, as_of=None,
-                    title=None, source=None, save_to='pnl_change.png', show=True):
+def plot_pnl_change(df, fwd=None, usd_rates=None, region_map=None, ccy_alias=None, min_change=100_000,
+                    as_of=None, title=None, source=None, save_to='pnl_change.png', show=True):
     """Left: each currency's PnL change this week, biggest move first (red = loss, blue = gain).
     Right (only with fwd=): the same currencies' net FX forward exposure now, + = long the currency,
     split by region if region_map is given.
@@ -57,6 +57,7 @@ def plot_pnl_change(df, fwd=None, usd_rates=None, region_map=None, min_change=10
     fwd         FX forward trades, latest snapshot (same columns as df_fwd_latest)
     usd_rates   cross-pair base currency rates, 1 unit = X USD, e.g. {'EUR': 1.08}
     region_map  JSON path or dict {region: [Strategy, ...]}
+    ccy_alias   currencies merged into one exposure row; default {'CNY': 'CNH', 'BRF': 'BRL'}, {} = no merge
     min_change  keep currencies whose |PnLChange| is more than this (USD)
     """
     ms.use()
@@ -94,7 +95,10 @@ def plot_pnl_change(df, fwd=None, usd_rates=None, region_map=None, min_change=10
     unmapped, regions = [], []
     if right is not None:
         w = _fwd_module()
-        expo, unmapped = w.currency_exposure(fwd, usd_rates, region_map)
+        alias = w.CCY_ALIAS if ccy_alias is None else ccy_alias
+        expo, unmapped = w.currency_exposure(fwd, usd_rates, region_map, alias)
+        in_book = set(fwd['CCY1']) | set(fwd['CCY2'])
+        merged = [(src, dst) for src, dst in alias.items() if src in in_book]
         expo = expo.reindex(shown['CCY']).fillna(0.0)
         if region_map is not None:
             regions = [c for c in expo.columns if c != 'Net']
@@ -161,6 +165,8 @@ def plot_pnl_change(df, fwd=None, usd_rates=None, region_map=None, min_change=10
         cob = pd.to_datetime(fwd['CobDate']).max()
         notes.append(f'Exposure: live FX forwards only as of {cob:%Y-%m-%d}, all strategies; other products in '
                      f"the PnL are not included.")
+        if merged:
+            notes.append('; '.join(f'{dst} includes {src}' for src, dst in merged) + '.')
         if unmapped:
             notes.append('Other = strategies not in the region map: ' + ', '.join(unmapped) + '.')
         if usd_rates:
