@@ -1,0 +1,14 @@
+{
+  "SG": [
+    "CNH Directional",
+    "Asia NDF"
+  ],
+  "CH": [
+    "HKD Directional",
+    "G10 Hedge",
+    "HUF Directional"
+  ],
+  "LATAM": [
+    "LATAM Macro"
+  ]
+}

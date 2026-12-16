@@ -22,6 +22,7 @@ CobDate|Strategy|Type|Ticker|TradeDT|ValueDT|FixingDT|PS1|CCY1|Amount1|PS2|CCY2|
     plot_change(tbl, top, cats, "out.png")
 直接运行本文件则用编的样例数据演示。
 """
+import json
 import sys
 from pathlib import Path
 
@@ -74,6 +75,37 @@ def net_exposure_change(prior: pd.DataFrame, now: pd.DataFrame, usd_rates=None) 
     t = pd.concat({"一周前": p, "最新": n}, axis=1).fillna(0.0)
     t["变化"] = t["最新"] - t["一周前"]
     return t.loc[t["变化"].abs().sort_values(ascending=False, kind="stable").index]
+
+
+def load_region_map(region_map):
+    """JSON 路径或字典 {地区: [Strategy, ...]} -> (地区顺序, {Strategy: 地区})。"""
+    if isinstance(region_map, (str, Path)):
+        with open(region_map, encoding="utf-8") as f:
+            region_map = json.load(f)
+    by_strategy = {}
+    for region, strategies in region_map.items():
+        for name in strategies:
+            name = str(name).strip()
+            if by_strategy.get(name, region) != region:
+                raise ValueError(f"Strategy {name!r} 同时出现在 {by_strategy[name]} 和 {region}")
+            by_strategy[name] = region
+    return list(region_map), by_strategy
+
+
+def region_exposure(df: pd.DataFrame, region_map, usd_rates=None):
+    """各货币对 × 地区的净敞口（USD）。映射里没有的 Strategy 记为 'Other'。
+
+    返回 (表, 有敞口却没在映射里的 Strategy 列表)。
+    """
+    regions, by_strategy = load_region_map(region_map)
+    d = trade_exposure(df, usd_rates)
+    name = d["Strategy"].astype(str).str.strip()
+    d["Region"] = name.map(by_strategy).fillna("Other")
+    unmapped = sorted(name[d["Region"].eq("Other") & d["ExpUSD"].ne(0)].unique())
+    t = d.pivot_table(index="Ticker", columns="Region", values="ExpUSD", aggfunc="sum", fill_value=0.0)
+    order = [r for r in regions if r in t.columns] + (["Other"] if "Other" in t.columns else [])
+    t = t[order]
+    return t.loc[:, t.ne(0).any()], unmapped
 
 
 def explain_change(prior: pd.DataFrame, now: pd.DataFrame, ticker: str, usd_rates=None):
@@ -216,12 +248,63 @@ def _diverging(ms, ax, labels, values, colours, label_colours):
     ax.spines["left"].set_visible(False)
 
 
-def exposure_dashboard(latest, week_ago, usd_rates=None, top_n=None, highlight=3, title=None,
-                       source=None, save_to="fx_exposure.png", show=True):
+# 地区是并列的类别：用柔和、分得开的色相（青灰、灰绿、沙色……），避开右栏表示变大/变小的红蓝
+REGION_COLOURS = ["#5f7488", "#9fb3a5", "#d4c09a", "#a99bb5", "#8fb0c0", "#c4a596"]  # 按 JSON 里的地区顺序用
+OTHER_COLOUR = "#dcdfe3"                                                              # 不在映射里的 Strategy
+
+
+def _text_on(colour):
+    """深色底用白字，浅色底用黑字。"""
+    r, g, b = matplotlib.colors.to_rgb(colour)
+    return "#1f1f1f" if 0.299 * r + 0.587 * g + 0.114 * b > 0.6 else "white"
+
+
+def _stacked(ms, ax, rows, regions, region_colour):
+    """按地区分段的横条：正的段往右叠，负的段往左叠；黑色短竖线标净值。"""
+    segs, ends, reach = [], [], 1e-9
+    for yy, (_, row) in enumerate(rows.iterrows()):
+        pos = neg = 0.0
+        for r in regions:
+            v = row[f"最新_{r}"] / MN
+            if v == 0:
+                continue
+            start = pos if v > 0 else neg
+            ax.barh(yy, v, left=start, color=region_colour[r], height=0.72)
+            segs.append((yy, start, v, r))
+            pos, neg = (pos + v, neg) if v > 0 else (pos, neg + v)
+        ends.append((yy, pos, neg, row["最新"] / MN))
+        reach = max(reach, pos, -neg)
+    reach *= 1.4
+    ax.set_xlim(-reach, reach)
+    for yy, start, v, r in segs:                          # 段够宽才写数字
+        if abs(v) >= 0.16 * reach:
+            ax.text(start + v / 2, yy, _m(ms, v * MN), ha="center", va="center",
+                    fontsize=8.5, color=_text_on(region_colour[r]), fontweight="bold")
+    for yy, pos, neg, net in ends:
+        ax.plot([net, net], [yy - 0.46, yy + 0.46], color=ms.INK, linewidth=2, solid_capstyle="butt")
+        mixed = pos > 0 and neg < 0
+        text = ("net " if mixed else "") + _m(ms, net * MN)
+        ax.text(pos if net >= 0 else neg, yy, f" {text} ", va="center",
+                ha="left" if net >= 0 else "right", fontsize=9.5, color=ms.INK, fontweight="bold")
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels(rows.index)
+    ax.axvline(0, color="#9a9a9a", linewidth=0.8)
+    ms.hide_value_axis(ax)
+    ax.spines["left"].set_visible(False)
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=region_colour[r]) for r in regions],
+              labels=list(regions), loc="upper left", bbox_to_anchor=(0, 0), ncol=len(regions),
+              frameon=False,
+              fontsize=9, handlelength=1.2, columnspacing=1.2)
+
+
+def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=None, highlight=3,
+                       title=None, source=None, save_to="fx_exposure.png", show=True):
     """左：最新净敞口按大小排名；右：一周变化按大小排名。返回各货币对的表（USD）。
 
     latest, week_ago  两份交易快照（df_fwd_latest, df_fwd_1W）
     usd_rates         交叉盘基础货币兑美元汇率，1 单位货币 = 多少 USD，如 {'EUR': 1.08}
+    region_map        地区映射：JSON 路径或字典 {地区: [Strategy, ...]}。给了就把左栏按地区分段上色，
+                      返回的表也多出每个地区的列（最新_SG 等）
     top_n             每栏只显示前 N 个货币对（None = 全部）
     highlight         左栏给本周变化最大的几个货币对上色，和右栏对应
     title             自己写标题；不传就按数据自动写
@@ -232,6 +315,18 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, top_n=None, highlight=3
     tbl = net_exposure_change(week_ago, latest, usd_rates)
     cob_now = pd.to_datetime(latest["CobDate"]).max()
     cob_prior = pd.to_datetime(week_ago["CobDate"]).max()
+
+    regions, unmapped = [], []
+    if region_map is not None:
+        by_region, unmapped = region_exposure(latest, region_map, usd_rates)
+        by_region = by_region.reindex(tbl.index, fill_value=0.0)
+        if not np.allclose(by_region.sum(axis=1), tbl["最新"]):
+            raise AssertionError("各地区之和不等于净敞口")
+        regions = list(by_region.columns)
+        for r in regions:
+            tbl[f"最新_{r}"] = by_region[r]
+        palette = iter(REGION_COLOURS * 3)
+        region_colour = {r: OTHER_COLOUR if r == "Other" else next(palette) for r in regions}
 
     now = tbl[tbl["最新"] != 0]
     now = now.loc[now["最新"].abs().sort_values(ascending=False, kind="stable").index]
@@ -249,10 +344,14 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, top_n=None, highlight=3
     fig, (left, right) = plt.subplots(1, 2, figsize=(13, 0.32 * rows + 3.8))
 
     caption = "All strategies combined, largest first"
-    if lead:
+    if regions:
+        caption += ". Split by region; black tick = net position"
+    elif lead:
         caption += f". Coloured: the {len(lead)} biggest movers this week"
     ms.panel_title(left, "Largest net exposure now", caption)
-    if len(now):
+    if len(now) and regions:
+        _stacked(ms, left, now, regions, region_colour)
+    elif len(now):
         _diverging(ms, left, now.index, now["最新"] / MN,
                    [move_colour[t] if t in lead else ms.PLAIN for t in now.index],
                    [move_colour[t] if t in lead else ms.INK for t in now.index])
@@ -302,6 +401,8 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, top_n=None, highlight=3
     notes.append("Exposure = live trades' first-currency notional in USD, Buy +, Sell " + ms.MINUS +
                  ". Live: ValueDT after CobDate; NDFs also need FixingDT after CobDate. "
                  "Gross = sum of the absolute pair exposures.")
+    if unmapped:
+        notes.append("Other = strategies not in the region map: " + ", ".join(unmapped) + ".")
     if usd_rates:
         notes.append("Cross pairs converted to USD at " +
                      ", ".join(f"1 {k} = {v:g} USD" for k, v in usd_rates.items()) + ".")
@@ -338,6 +439,7 @@ SAMPLE = [
     (72015, "G10 Hedge",       "DF",  "USD/SGD", "2026-10-05", "2027-01-05", "Buy",  12, 1.2930,  "both"),
     (72016, "HUF Directional", "DF",  "EUR/HUF", "2026-10-14", "2027-04-14", "Sell", 20, 402.50,  "both"),   # 交叉盘
     (72017, "XOF Hedge",       "DF",  "EUR/XOF", "2026-08-03", "2027-02-03", "Buy",  12, 655.957, "both"),   # 交叉盘
+    (72018, "LATAM Macro",     "DF",  "USD/HKD", "2026-11-04", "2027-05-04", "Sell", 15, 7.7710,  "both"),   # 和 HKD 账户方向相反
     # 本周新做
     (72101, "CNH Directional", "DF",  "USD/CNH", "2026-12-10", "2027-03-10", "Sell", 60, 7.0310,  "now"),
     (72102, "CNH Directional", "DF",  "USD/CNH", "2026-12-14", "2027-06-14", "Sell", 35, 7.0150,  "now"),
@@ -350,6 +452,11 @@ SAMPLE = [
 ]
 SAMPLE_AMEND_NOW = {72008: 18}  # 最新快照里改了金额（USD 百万）
 SAMPLE_USD_RATES = {"EUR": 1.08}  # 编的：1 EUR = 1.08 USD
+SAMPLE_REGION_MAP = {               # 编的；XOF Hedge 故意不放，会归到 Other
+    "SG": ["CNH Directional", "Asia NDF"],
+    "CH": ["HKD Directional", "G10 Hedge", "HUF Directional"],
+    "LATAM": ["LATAM Macro"],
+}
 COB_PRIOR, COB_NOW = "2026-12-08", "2026-12-15"
 
 
@@ -397,5 +504,14 @@ if __name__ == "__main__":
     exposure_dashboard(latest=now, week_ago=prior, usd_rates=SAMPLE_USD_RATES,
                        source="made-up sample data", save_to=out / "fx_exposure.png", show=False)
     print(f"\n图: {out / 'fx_exposure.png'}")
+
+    (out / "sample_region_map.json").write_text(json.dumps(SAMPLE_REGION_MAP, indent=2), encoding="utf-8")
+    by_region = exposure_dashboard(latest=now, week_ago=prior, usd_rates=SAMPLE_USD_RATES,
+                                   region_map=out / "sample_region_map.json",
+                                   source="made-up sample data",
+                                   save_to=out / "fx_exposure_by_region.png", show=False)
+    print("\n== 最新净敞口按地区（USD 百万）==")
+    print((by_region.filter(like="最新") / MN).round(1).to_string())
+    print(f"图: {out / 'fx_exposure_by_region.png'}")
     plot_change(tbl, top, cats, out / "weekly_exposure_change.png")
     print(f"\n图: {out / 'weekly_exposure_change.png'}")
