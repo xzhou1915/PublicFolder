@@ -291,20 +291,24 @@ def _stacked(ms, ax, rows, regions, region_colour):
     ax.axvline(0, color="#9a9a9a", linewidth=0.8)
     ms.hide_value_axis(ax)
     ax.spines["left"].set_visible(False)
-    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=region_colour[r]) for r in regions],
-              labels=list(regions), loc="upper left", bbox_to_anchor=(0, 0), ncol=len(regions),
+    shown = [r for r in regions if rows[f"最新_{r}"].ne(0).any()]
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=region_colour[r]) for r in shown],
+              labels=shown, loc="upper left", bbox_to_anchor=(0, 0), ncol=max(len(shown), 1),
               frameon=False,
               fontsize=9, handlelength=1.2, columnspacing=1.2)
 
 
-def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=None, highlight=3,
-                       title=None, source=None, save_to="fx_exposure.png", show=True):
+def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, min_exposure=20e6,
+                       min_move=10e6, top_n=None, highlight=3, title=None, source=None,
+                       save_to="fx_exposure.png", show=True):
     """左：最新净敞口按大小排名；右：一周变化按大小排名。返回各货币对的表（USD）。
 
     latest, week_ago  两份交易快照（df_fwd_latest, df_fwd_1W）
     usd_rates         交叉盘基础货币兑美元汇率，1 单位货币 = 多少 USD，如 {'EUR': 1.08}
     region_map        地区映射：JSON 路径或字典 {地区: [Strategy, ...]}。给了就把左栏按地区分段上色，
                       返回的表也多出每个地区的列（最新_SG 等）
+    min_exposure      左栏门槛：净敞口绝对值至少这么多 USD 才画（默认 2,000 万；0 = 全画）
+    min_move          右栏门槛：一周变化绝对值至少这么多 USD 才画（默认 1,000 万；0 = 全画）
     top_n             每栏只显示前 N 个货币对（None = 全部）
     highlight         左栏给本周变化最大的几个货币对上色，和右栏对应
     title             自己写标题；不传就按数据自动写
@@ -328,9 +332,13 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=
         palette = iter(REGION_COLOURS * 3)
         region_colour = {r: OTHER_COLOUR if r == "Other" else next(palette) for r in regions}
 
-    now = tbl[tbl["最新"] != 0]
+    exp_cut, move_cut = _m(ms, min_exposure, signed=False), _m(ms, min_move, signed=False)
+    live = tbl[tbl["最新"] != 0]
+    now = live[live["最新"].abs() >= min_exposure]
     now = now.loc[now["最新"].abs().sort_values(ascending=False, kind="stable").index]
-    moves = tbl[tbl["变化"] != 0]                    # 已按 |变化| 排好
+    moved = tbl[tbl["变化"] != 0]
+    moves = moved[moved["变化"].abs() >= min_move]    # 已按 |变化| 排好
+    left_out, right_out = len(live) - len(now), len(moved) - len(moves)
     if top_n:
         now, moves = now.head(top_n), moves.head(top_n)
 
@@ -343,7 +351,8 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=
     rows = max(len(now), len(moves), 1)
     fig, (left, right) = plt.subplots(1, 2, figsize=(13, 0.32 * rows + 3.8))
 
-    caption = "All strategies combined, largest first"
+    caption = f"{exp_cut} or more either way, all strategies combined" if min_exposure else \
+        "All strategies combined, largest first"
     if regions:
         caption += ". Split by region; black tick = net position"
     elif lead:
@@ -356,15 +365,16 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=
                    [move_colour[t] if t in lead else ms.PLAIN for t in now.index],
                    [move_colour[t] if t in lead else ms.INK for t in now.index])
     else:
-        ms.empty(left, "No live exposure")
+        ms.empty(left, f"No pair with net exposure of {exp_cut} or more")
 
     ms.panel_title(right, "Biggest moves this week",
-                   "Latest minus one week earlier. Red = exposure grew, blue = shrank")
+                   (f"Change of {move_cut} or more either way. " if min_move else "Latest minus one week earlier. ")
+                   + "Red = exposure grew, blue = shrank")
     if len(moves):
         _diverging(ms, right, moves.index, moves["变化"] / MN,
                    [move_colour[t] for t in moves.index], [move_colour[t] for t in moves.index])
     else:
-        ms.empty(right, "No change this week")
+        ms.empty(right, f"No pair moved by {move_cut} or more")
 
     for ax in (left, right):
         ax.set_ylim(rows - 0.5, -0.5)                 # 两栏行距一致，最大的在最上面
@@ -378,9 +388,13 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=
             else:
                 title = f"{big} is the largest exposure ({big_txt}); {mover} moved most this week ({move_txt})"
         elif len(now):
-            title = f"{now.index[0]} is the largest exposure; nothing changed this week"
+            title = (f"{now.index[0]} is the largest exposure ({_m(ms, now['最新'].iloc[0])}); "
+                     f"no pair moved {move_cut} or more this week")
+        elif len(moves):
+            title = (f"No pair above {exp_cut}; {moves.index[0]} moved most this week "
+                     f"({_m(ms, moves['变化'].iloc[0])})")
         else:
-            title = "No live FX forward exposure"
+            title = f"No pair above {exp_cut} and no move of {move_cut} or more this week"
 
     subtitle = (f"Net FX forward exposure by pair, USD millions, + = long the first currency"
                 f"  |  {cob_now:%Y-%m-%d} vs {cob_prior:%Y-%m-%d}")
@@ -406,6 +420,9 @@ def exposure_dashboard(latest, week_ago, usd_rates=None, region_map=None, top_n=
     if usd_rates:
         notes.append("Cross pairs converted to USD at " +
                      ", ".join(f"1 {k} = {v:g} USD" for k, v in usd_rates.items()) + ".")
+    if left_out or right_out:
+        notes.append(f"Left panel leaves out {left_out} pairs under {exp_cut}; "
+                     f"right panel leaves out {right_out} that moved less than {move_cut}.")
     if top_n:
         notes.append(f"Showing the top {top_n} pairs in each panel.")
     ms.finish(fig, title, subtitle, stats, notes)
