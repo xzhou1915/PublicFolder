@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import sys
 from pathlib import Path
 
 import matplotlib.dates as mdates
@@ -28,6 +29,22 @@ REQUIRED_COLUMNS = {
     *GREEK_INPUT_COLUMNS.values(),
 }
 USD_MILLION = 1_000_000
+
+
+def load_mystyle():
+    """The personal chart style (colours, number format), kept in PublicFolder/VaRDashboard."""
+    try:
+        import mystyle
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[1] / "VaRDashboard"))
+        try:
+            import mystyle
+        except ImportError:
+            raise ImportError("Cannot find mystyle.py, expected in PublicFolder/VaRDashboard") from None
+    return mystyle
+
+
+ms = load_mystyle()
 
 
 def parse_args() -> argparse.Namespace:
@@ -377,6 +394,27 @@ def draw_dashboard(
     plt.close(fig)
 
 
+def month_ticks(start: pd.Timestamp, end: pd.Timestamp, most: int = 6) -> list[tuple[pd.Timestamp, str]]:
+    """First-of-month ticks, as many as fit; the year is written once per year."""
+    months = pd.date_range(start.normalize().replace(day=1), end, freq="MS")
+    months = [month for month in months if month >= start]
+    for step in (1, 2, 3, 6, 12, 24, 60):
+        ticks = [m for m in months if (m.year * 12 + m.month - 1) % step == 0]
+        if len(ticks) <= most:
+            break
+    labels, year = [], None
+    for tick in ticks:
+        labels.append((tick, f"{tick:%b}" if tick.year == year else f"{tick:%b %Y}"))
+        year = tick.year
+    return labels
+
+
+def greek_label(value: float) -> str:
+    """Whole USD m, or USD k below 1m, so that a small Greek is not shown as zero."""
+    if abs(value) >= 0.9995 * USD_MILLION:
+        return ms.num(value / USD_MILLION, "m", signed=True)
+    return "0" if abs(value) < 500 else ms.num(value / 1000, "k", signed=True)
+
 
 def svg_panel_markup(
     netted: pd.DataFrame,
@@ -384,107 +422,144 @@ def svg_panel_markup(
     pair_order: list[str],
     as_of: pd.Timestamp,
 ) -> str:
+    """One row per pair: a bubble per expiry (calls above puts) and the pair total on the right."""
     metric = f"Net{greek}"
-    width, step = 980, 66
-    left, right, top, bottom = 100, 220, 25, 48
+    width, step = 660, 44
+    left, right, top, bottom = 74, 66, 24, 26
+    label_room = 112  # the value label of the last expiry
     height = top + len(pair_order) * step + bottom
-    x_min = min(as_of, netted["ExpiryDate"].min()) - pd.Timedelta(days=12)
-    x_max = max(as_of + pd.Timedelta(days=30), netted["ExpiryDate"].max()) + pd.Timedelta(days=50)
+    end = width - right
+    x_min = min(as_of, netted["ExpiryDate"].min()) - pd.Timedelta(days=6)
+    x_max = max(as_of + pd.Timedelta(days=30), netted["ExpiryDate"].max())
     span_seconds = max((x_max - x_min).total_seconds(), 1)
 
     def x_position(value: pd.Timestamp) -> float:
-        return left + (value - x_min).total_seconds() / span_seconds * (width - left - right)
+        return left + 6 + (value - x_min).total_seconds() / span_seconds * (end - label_room - left - 6)
 
-    def y_position(pair: str) -> float:
-        return top + pair_order.index(pair) * step + step / 2
-
-    parts = [
-        f'<svg viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="{greek} by currency pair and expiry">'
-    ]
+    floor = height - bottom
     band_x = x_position(as_of)
     band_width = x_position(as_of + pd.Timedelta(days=30)) - band_x
-    parts.append(
-        f'<rect x="{band_x:.2f}" y="{top}" width="{band_width:.2f}" '
-        f'height="{height-top-bottom}" fill="#f3b65c" fill-opacity=".18"/>'
-    )
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" style="--w:{width}px;max-width:{width * 1.3:.0f}px" role="img" '
+        f'aria-label="{greek} by currency pair and expiry">',
+        f'<rect x="{band_x:.1f}" y="{top}" width="{band_width:.1f}" height="{floor - top}" class="soon"/>',
+        f'<text x="{width}" y="{top - 9}" text-anchor="end" class="t">Total</text>',
+    ]
+    for tick, label in month_ticks(x_min, x_max):
+        x = x_position(tick)
+        parts.append(f'<line x1="{x:.1f}" y1="{top}" x2="{x:.1f}" y2="{floor}" class="g"/>')
+        parts.append(f'<text x="{x:.1f}" y="{height - 8}" text-anchor="middle" class="t">{label}</text>')
+    parts.append(f'<line x1="0" y1="{top}" x2="{width}" y2="{top}" class="ax"/>')
+    parts.append(f'<line x1="{band_x:.1f}" y1="{top}" x2="{band_x:.1f}" y2="{floor}" class="now"/>')
 
-    tick = pd.Timestamp(x_min.year, x_min.month, 1)
-    tick_index = 0
-    while tick <= x_max:
-        if tick_index % 2 == 0:
-            tick_x = x_position(tick)
-            parts.append(
-                f'<line x1="{tick_x:.2f}" y1="{top}" x2="{tick_x:.2f}" '
-                f'y2="{height-bottom}" class="grid-line"/>'
-            )
-            parts.append(
-                f'<text x="{tick_x:.2f}" y="{height-18}" text-anchor="middle" '
-                f'class="axis-label">{tick:%b %y}</text>'
-            )
-        tick = tick + pd.DateOffset(months=1)
-        tick_index += 1
-
-    totals = netted.groupby("Pair")[metric].sum().reindex(pair_order)
-    for pair in pair_order:
-        pair_y = y_position(pair)
-        total = float(totals.loc[pair])
-        total_m = int(round(total / USD_MILLION))
-        total_text = f"{total_m:+d}m"
-        total_color = "#14866d" if total >= 0 else "#d84b5b"
-        parts.append(
-            f'<line x1="{left}" y1="{pair_y:.2f}" x2="{width-right}" '
-            f'y2="{pair_y:.2f}" class="grid-line"/>'
-        )
-        parts.append(
-            f'<text x="{left-9}" y="{pair_y+4:.2f}" text-anchor="end" '
-            f'class="pair-label">{html.escape(pair)}</text>'
-        )
-        parts.append(
-            f'<text x="{width-right+8}" y="{pair_y+4:.2f}" class="total-label" '
-            f'font-size="18" font-weight="700" fill="{total_color}">Σ {total_text}</text>'
-        )
-
-    asof_x = x_position(as_of)
-    parts.append(
-        f'<line x1="{asof_x:.2f}" y1="{top}" x2="{asof_x:.2f}" '
-        f'y2="{height-bottom}" class="asof-line"/>'
-    )
     max_abs = max(float(netted[metric].abs().max()), 1)
-    for row in netted.itertuples():
-        raw_value = float(getattr(row, metric))
-        point_x = x_position(pd.Timestamp(row.ExpiryDate))
-        point_y = y_position(row.Pair) + (-8 if row.OptionType == "Call" else 8)
-        radius = 7 + 17 * math.sqrt(abs(raw_value) / max_abs)
-        color = "#2463eb" if row.OptionType == "Call" else "#8b58c7"
-        letter = "C" if row.OptionType == "Call" else "P"
-        value_m = int(round(raw_value / USD_MILLION))
-        label = f"{value_m:+d}m"
-        if row.Positions > 1:
-            label += f" · {row.Positions} trades"
-        tooltip = html.escape(
-            f"{row.Pair} · {row.OptionType} · {row.ExpiryDate:%Y-%m-%d}\n"
-            f"Net {greek}: {raw_value:,.0f} USD\nPositions netted: {row.Positions}"
-        )
+    totals = netted.groupby("Pair")[metric].sum()
+    for index, pair in enumerate(pair_order):
+        middle = top + index * step + step / 2
+        parts.append(f'<line x1="0" y1="{middle + step / 2}" x2="{width}" y2="{middle + step / 2}" class="g"/>')
+        parts.append(f'<text x="0" y="{middle + 4.5}" class="p">{html.escape(pair)}</text>')
         parts.append(
-            f'<line x1="{point_x+radius:.2f}" y1="{point_y:.2f}" '
-            f'x2="{point_x+radius+7:.2f}" y2="{point_y:.2f}" '
-            f'class="leader" stroke="{color}"/>'
+            f'<text x="{width}" y="{middle + 4.5}" text-anchor="end" class="v">'
+            f"{greek_label(float(totals.loc[pair]))}</text>"
         )
-        parts.append(
-            f'<circle cx="{point_x:.2f}" cy="{point_y:.2f}" r="{radius:.2f}" '
-            f'fill="{color}" stroke="#fff" stroke-width="1.5"><title>{tooltip}</title></circle>'
-        )
-        parts.append(
-            f'<text x="{point_x:.2f}" y="{point_y+3:.2f}" text-anchor="middle" '
-            f'fill="#fff" font-size="11" font-weight="700">{letter}</text>'
-        )
-        parts.append(
-            f'<text x="{point_x+radius+10:.2f}" y="{point_y+4:.2f}" '
-            f'class="value-label">{html.escape(label)}</text>'
-        )
+        rows = netted.loc[netted["Pair"].eq(pair)]
+        both = rows["OptionType"].nunique() > 1
+        for option_type, offset in (("Call", -10.5), ("Put", 10.5)):
+            lane = rows.loc[rows["OptionType"].eq(option_type)].sort_values("ExpiryDate")
+            y = middle + (offset if both else 0)
+            bubbles = []
+            for row in lane.itertuples():
+                value = float(getattr(row, metric))
+                bubbles.append(
+                    (x_position(pd.Timestamp(row.ExpiryDate)), 3 + 7.5 * math.sqrt(abs(value) / max_abs), value, row)
+                )
+            labels, circles, used = [], [], left
+            for position, (x, radius, value, row) in enumerate(bubbles):
+                tooltip = html.escape(
+                    f"{pair} {option_type}, {row.ExpiryDate:%d %b %Y}\n"
+                    f"Net {greek.lower()} {ms.num(value, signed=True)} USD\n"
+                    f"{row.Positions} trade{'s' if row.Positions > 1 else ''} netted"
+                )
+                circles.append(
+                    (radius, f'<circle cx="{x:.1f}" cy="{y}" r="{radius:.1f}" class="{option_type.lower()}" data-tip="{tooltip}"/>')
+                )
+                # The label goes right of its bubble, else left, else only into the tooltip.
+                limit = bubbles[position + 1][0] - bubbles[position + 1][1] - 4 if position + 1 < len(bubbles) else end - 2
+                text = greek_label(value)
+                count = f" · {row.Positions} trades" if row.Positions > 1 else ""
+                room, wide = 7.2 * len(text) + 5, 5.7 * len(count)
+                if x + radius + 5 + room + wide <= limit:
+                    labels.append((x + radius + 5, "start", text, count))
+                    used = x + radius + 5 + room + wide
+                elif x + radius + 5 + room <= limit:
+                    labels.append((x + radius + 5, "start", text, ""))
+                    used = x + radius + 5 + room
+                elif x - radius - 5 - room >= used + 9:
+                    labels.append((x - radius - 5, "end", text, ""))
+                    used = x + radius
+                else:
+                    used = x + radius
+            # Large bubbles first, so that a small one is never hidden under them.
+            parts.extend(circle for _, circle in sorted(circles, key=lambda item: -item[0]))
+            for x, anchor, text, count in labels:
+                small = f'<tspan class="n">{count}</tspan>' if count else ""
+                parts.append(f'<text x="{x:.1f}" y="{y + 4.5}" text-anchor="{anchor}" class="v">{text}{small}</text>')
     parts.append("</svg>")
     return "\n".join(parts)
+
+
+PAGE_CSS = """
+:root{--ink:__INK__;--muted:__MUTED__;--plain:__PLAIN__;--accent:__ACCENT__;--accent2:__ACCENT2__;--red:__RED__;--blue:__BLUE__;--grid:#e8e8e8;--axis:#9a9a9a;--wash:#edf2f7}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--ink);font:14px/1.5 Arial,Helvetica,"Microsoft YaHei",sans-serif}
+main{max-width:1440px;margin:0 auto;padding:34px 28px 40px}
+h1{margin:0;font-size:28px;line-height:1.3}
+h2{margin:0;font-size:17.5px;line-height:1.35}
+.sub{margin:10px 0 0;color:var(--muted);font-size:15.5px}
+.stats{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 28px;margin:22px 0 34px;font-size:17.5px;font-weight:700}
+.stats small{font-size:13.5px;font-weight:400;color:var(--muted)}
+.cap{margin:2px 0 10px;color:var(--muted);font-size:13.5px}
+.key{display:inline-block;width:10px;height:10px;margin:0 5px 0 0}
+.key.dot{border-radius:50%}
+.cap .key:not(:first-child){margin-left:16px}
+.part{margin-top:48px;padding-top:26px;border-top:1px solid var(--axis)}
+.part>header{display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:4px 24px}
+.part>header h2{font-size:22px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:34px 52px;margin-top:14px}
+.two>*{min-width:0}
+svg{display:block;width:100%;height:auto;overflow:visible;font-family:inherit}
+svg text{font-size:12px;fill:var(--muted)}
+svg .p{font-size:13px;fill:var(--ink)}
+svg .v{font-size:12.5px;font-weight:700;fill:var(--ink);paint-order:stroke;stroke:#fff;stroke-width:4px;stroke-linejoin:round}
+svg .n{font-size:11.5px;font-weight:400;fill:var(--muted)}
+svg .g{stroke:var(--grid)}svg .ax{stroke:var(--axis)}svg .now{stroke:var(--muted);stroke-dasharray:4 3}
+svg .soon{fill:var(--wash)}
+svg .call{fill:var(--accent)}svg .put{fill:var(--accent2)}
+svg circle.call,svg circle.put{stroke:#fff;stroke-width:1}
+.wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px;font-variant-numeric:tabular-nums}
+th{padding:8px;color:var(--muted);font-weight:700;text-align:left;white-space:nowrap;box-shadow:inset 0 -1px 0 var(--axis)}
+td{padding:7px 8px;border-bottom:1px solid var(--grid);white-space:nowrap}
+th.num,td.num{text-align:right}
+th:first-child,td:first-child{padding-left:0}
+tbody tr:hover{background:#f6f8fa}
+.good{color:var(--blue)}.bad{color:var(--red)}
+.box{max-height:560px;overflow:auto;border-bottom:1px solid var(--grid)}
+.box table{font-size:12.5px}
+.box th{position:sticky;top:0;background:#fff;cursor:pointer;user-select:none}
+.box th:hover{color:var(--ink)}
+.box th[aria-sort=ascending]::after{content:" ↑"}.box th[aria-sort=descending]::after{content:" ↓"}
+.box th:first-child,.box td:first-child{padding-left:8px}
+input{width:240px;margin-bottom:8px;padding:6px 9px;border:1px solid var(--plain);border-radius:3px;font:inherit}
+input:focus-visible,th:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.notes{margin-top:36px;color:var(--muted);font-size:12.5px}
+.notes p{margin:4px 0}
+.notes a{color:inherit}
+#tip{position:fixed;z-index:9;display:none;pointer-events:none;padding:6px 9px;background:#fff;border:1px solid var(--plain);font-size:12.5px;line-height:1.45;white-space:pre}
+@media(max-width:1000px){.two{grid-template-columns:minmax(0,1fr)}.stats{justify-content:flex-start}}
+@media(max-width:620px){main{padding:22px 16px 30px}h1{font-size:22px}.sub{font-size:14px}.chart{overflow-x:auto}.chart svg{min-width:calc(var(--w)*.76)}}
+@media print{main{max-width:none;padding:0}.box{max-height:none;overflow:visible}input{display:none}}
+"""
 
 
 def write_html_dashboard(
@@ -492,72 +567,101 @@ def write_html_dashboard(
     netted: pd.DataFrame,
     output: Path,
     as_of: pd.Timestamp,
+    title: str | None = None,
+    subtitle: str | None = None,
+    stats: list[tuple[str, str]] | None = None,
 ) -> None:
+    """title, subtitle and stats (text, colour) go on top; without them the Greeks supply the headline."""
     pair_order = common_pair_order(netted)
-    chart_svgs = {
-        greek: svg_panel_markup(netted, greek, pair_order, as_of)
+    totals = {greek: float(netted[f"Net{greek}"].sum()) for greek in GREEK_INPUT_COLUMNS}
+    if title is None:
+        deltas = netted.groupby("Pair")["NetDelta"].sum()
+        largest = deltas.abs().idxmax()
+        title = f"Net delta {greek_label(totals['Delta'])} USD, largest in {largest} ({greek_label(float(deltas[largest]))})"
+    if subtitle is None:
+        subtitle = f"FX options | netted Greeks by expiry, USD | as of {as_of:%d %b %Y}"
+    if stats is None:
+        stats = [(f"{greek} {greek_label(total)}", ms.INK) for greek, total in totals.items()]
+    # The stat text may carry <small>; everything in it comes from this code, not from the input file.
+    stats_html = "".join(f'<span style="color:{colour}">{text}</span>' for text, colour in stats)
+    charts = "".join(
+        f'<div><h2>{greek} {greek_label(totals[greek])}</h2>'
+        f'<div class="chart">{svg_panel_markup(netted, greek, pair_order, as_of)}</div></div>'
         for greek in GREEK_INPUT_COLUMNS
-    }
+    )
+
     headers, rows = format_trade_table(trades)
+    numeric = {"Strike", "Delta", "Gamma", "Theta", "Vega", "Notional", "PnL"}
     header_html = "".join(
-        f'<th onclick="sortTable({index})">{html.escape(header)} <span>↕</span></th>'
+        f'<th{" class=num" if header in numeric else ""} tabindex="0" onclick="sortTable({index})" '
+        f"onkeydown=\"if(event.key==='Enter')sortTable({index})\">{html.escape(header)}</th>"
         for index, header in enumerate(headers)
     )
     row_html = []
     for row in rows:
         cells = "".join(
-            f'<td data-value="{html.escape(value.replace(",", ""))}">{html.escape(value)}</td>'
-            for value in row
+            f'<td class="num" data-value="{html.escape(value.replace(",", ""))}">'
+            f'{html.escape(value.replace("-", ms.MINUS))}</td>'
+            if header in numeric
+            else f'<td data-value="{html.escape(value)}">{html.escape(value)}</td>'
+            for header, value in zip(headers, row)
         )
         row_html.append(f"<tr>{cells}</tr>")
+
+    css = PAGE_CSS
+    for name in ("INK", "MUTED", "PLAIN", "ACCENT2", "ACCENT", "RED", "BLUE"):
+        css = css.replace(f"__{name}__", getattr(ms, name))
 
     template = r'''<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>FX Options Greeks Dashboard</title>
-<style>
-:root{--ink:#172433;--muted:#687789;--line:#dfe6ee;--navy:#173151;--bg:#f4f7fb;--call:#2463eb;--put:#8b58c7;--pos:#14866d;--neg:#d84b5b}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:Arial,Helvetica,sans-serif}
-main{max-width:1900px;margin:0 auto;padding:28px}header{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:17px}
-h1{margin:0 0 7px;font-size:28px}.subtitle,.asof{color:var(--muted);font-size:13px}.asof{white-space:nowrap}
-.legend{display:flex;gap:17px;align-items:center;margin:0 0 15px;font-size:12px;color:var(--muted)}.key{display:flex;align-items:center;gap:6px}.dot{width:14px;height:14px;border-radius:50%;display:inline-grid;place-items:center;color:#fff;font-size:8px;font-weight:bold}.band{width:22px;height:12px;background:rgba(243,182,92,.28);border:1px solid rgba(167,102,20,.25)}
-.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.chart-card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 12px 8px;box-shadow:0 4px 14px rgba(23,49,81,.05);overflow:visible}
-.chart-card h2{margin:0 0 4px 10px;font-size:18px}.chart-card svg{display:block;width:100%;height:auto;overflow:visible}.trades{margin-top:24px;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 4px 14px rgba(23,49,81,.05)}
-.toolbar{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:16px 18px;border-bottom:1px solid var(--line)}.toolbar h2{margin:0;font-size:18px}input{min-width:300px;padding:9px 12px;border:1px solid #bdc9d6;border-radius:7px;font-size:13px}
-.table-wrap{overflow:auto;max-height:620px}table{width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap}th{position:sticky;top:0;z-index:1;padding:10px;background:var(--navy);color:#fff;text-align:left;cursor:pointer;user-select:none}th span{opacity:.55;font-size:10px}
-td{padding:9px 10px;border-bottom:1px solid #e8edf2}tbody tr:nth-child(even){background:#f7f9fc}tbody tr:hover{background:#edf4ff}.footer{padding:12px 18px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
-.axis-label{font-size:10px;fill:#526273}.pair-label{font-size:12px;fill:#26384a;font-weight:600}.value-label{font-size:13px;fill:#26384a;font-weight:700;paint-order:stroke;stroke:#fff;stroke-width:6px;stroke-linejoin:round}.total-label{font-size:18px;font-weight:700}.grid-line{stroke:#e4eaf0;stroke-width:1}.asof-line{stroke:#657588;stroke-width:1.2;stroke-dasharray:5 4}.leader{stroke-width:1;opacity:.75}
-@media(max-width:1100px){.chart-grid{grid-template-columns:1fr}header,.toolbar{align-items:flex-start;flex-direction:column}input{min-width:100%;width:100%}}
-@media print{body{background:#fff}main{max-width:none;padding:0}.chart-card,.trades{box-shadow:none}.table-wrap{max-height:none;overflow:visible}input{display:none}}
-</style>
+<title>FX Options Dashboard</title>
+<style>__CSS__</style>
 </head>
 <body><main>
-<header><div><h1>FX Options — Netted Greeks by Expiry and Type</h1><div class="subtitle">Native SVG charts · Whole USD millions · Pair order follows total net Delta from smallest to largest · Hover for exact values</div></div><div class="asof">As of __AS_OF_LABEL__</div></header>
-<div class="legend"><span class="key"><span class="dot" style="background:var(--call)">C</span>Call</span><span class="key"><span class="dot" style="background:var(--put)">P</span>Put</span><span class="key"><span class="band"></span>Expires within 30 calendar days</span><span>Σ = total by currency pair</span></div>
-<section class="chart-grid"><article class="chart-card"><h2>Delta</h2>__DELTA_SVG__</article><article class="chart-card"><h2>Gamma</h2>__GAMMA_SVG__</article><article class="chart-card"><h2>Theta</h2>__THETA_SVG__</article><article class="chart-card"><h2>Vega</h2>__VEGA_SVG__</article></section>
-<section class="trades"><div class="toolbar"><h2>Original trades — __COUNT__ rows</h2><input id="search" type="search" placeholder="Filter trades…" oninput="filterTrades()"></div><div class="table-wrap"><table id="tradeTable"><thead><tr>__HEADERS__</tr></thead><tbody>__ROWS__</tbody></table></div><div class="footer">Unnetted trades and raw input amounts. ThetaPortCCY and VegaPortCCY are displayed as Theta and Vega. Click a heading to sort.</div></section>
+<h1>__TITLE__</h1>
+<p class="sub">__SUBTITLE__</p>
+<div class="stats">__STATS__</div>
+<!--SECTIONS-->
+<section class="part">
+  <header><h2>Netted Greeks by expiry</h2></header>
+  <p class="cap"><span class="key dot" style="background:var(--accent)"></span>Call<span class="key dot" style="background:var(--accent2)"></span>Put<span class="key" style="background:var(--wash)"></span>Expires within 30 days. USD, bubble size = net Greek, pairs ordered by total delta. Dashed line = as-of date</p>
+  <div class="two">__CHARTS__</div>
+</section>
+<section class="part">
+  <header><div><h2>Original trades, __COUNT__ rows</h2><p class="cap">Unnetted, raw input amounts. Click a heading to sort</p></div><input id="search" type="search" placeholder="Filter trades" aria-label="Filter trades" oninput="filterTrades()"></header>
+  <div class="box"><table id="tradeTable"><thead><tr>__HEADERS__</tr></thead><tbody>__ROWS__</tbody></table></div>
+</section>
+<section class="notes"><!--NOTES-->
+<p>Greeks: the latest snapshot, summed by pair, expiry and option type. ThetaPortCCY and VegaPortCCY are shown as Theta and Vega. Hover over a bubble for the exact amount; a label that does not fit is only in the hover text.</p>
+</section>
 </main>
+<div id="tip"></div>
 <script>
-
-let direction=1;
-function filterTrades(){const q=document.getElementById('search').value.toLowerCase();document.querySelectorAll('#tradeTable tbody tr').forEach(r=>r.style.display=r.textContent.toLowerCase().includes(q)?'':'none')}
-function sortTable(c){const b=document.querySelector('#tradeTable tbody'),r=Array.from(b.rows);direction*=-1;r.sort((x,y)=>{const a=x.cells[c].dataset.value,d=y.cells[c].dataset.value,an=Number(a),dn=Number(d);return(a!==''&&d!==''&&Number.isFinite(an)&&Number.isFinite(dn)?an-dn:a.localeCompare(d))*direction});r.forEach(x=>b.appendChild(x))}
+let sorted=-1,direction=1;
+function filterTrades(){const q=document.getElementById('search').value.toLowerCase().replaceAll('\u2212','-');document.querySelectorAll('#tradeTable tbody tr').forEach(r=>r.style.display=r.textContent.replaceAll('\u2212','-').toLowerCase().includes(q)?'':'none')}
+function sortTable(c){const b=document.querySelector('#tradeTable tbody'),r=Array.from(b.rows);direction=c===sorted?-direction:1;sorted=c;r.sort((x,y)=>{const a=x.cells[c].dataset.value,d=y.cells[c].dataset.value,an=Number(a),dn=Number(d);return(a!==''&&d!==''&&Number.isFinite(an)&&Number.isFinite(dn)?an-dn:a.localeCompare(d))*direction});r.forEach(x=>b.appendChild(x));document.querySelectorAll('#tradeTable th').forEach((h,i)=>i===c?h.setAttribute('aria-sort',direction>0?'ascending':'descending'):h.removeAttribute('aria-sort'))}
+(function(){const tip=document.getElementById('tip');
+document.addEventListener('mousemove',e=>{const t=e.target.closest&&e.target.closest('[data-tip]');if(!t){tip.style.display='none';return}
+tip.textContent=t.dataset.tip;tip.style.display='block';const over=e.clientX+tip.offsetWidth+20>innerWidth;
+tip.style.left=(over?e.clientX-tip.offsetWidth-12:e.clientX+14)+'px';tip.style.top=Math.min(e.clientY+14,innerHeight-tip.offsetHeight-6)+'px'})})();
 </script></body></html>
 '''
     document = (
-        template.replace("__AS_OF_LABEL__", as_of.strftime("%d %b %Y"))
+        template.replace("__CSS__", css)
+        .replace("__TITLE__", html.escape(title))
+        .replace("__SUBTITLE__", html.escape(subtitle))
+        .replace("__STATS__", stats_html)
         .replace("__COUNT__", str(len(trades)))
+        .replace("__CHARTS__", charts)
         .replace("__HEADERS__", header_html)
         .replace("__ROWS__", "\n".join(row_html))
-        .replace("__DELTA_SVG__", chart_svgs["Delta"])
-        .replace("__GAMMA_SVG__", chart_svgs["Gamma"])
-        .replace("__THETA_SVG__", chart_svgs["Theta"])
-        .replace("__VEGA_SVG__", chart_svgs["Vega"])
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(document, encoding="utf-8")
+
 
 def main() -> None:
     args = parse_args()

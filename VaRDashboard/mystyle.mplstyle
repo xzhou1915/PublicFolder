@@ -27,7 +27,7 @@ axes.labelcolor: 6b6b6b
 axes.labelsize: 9
 axes.grid: True
 axes.axisbelow: True
-axes.prop_cycle: cycler('color', ['5f7488', 'e6820e', 'b9c3cd', 'd1362f', '2b7bcb'])
+axes.prop_cycle: cycler('color', ['5f7488', '1f4e79', 'b9c3cd', 'd1362f', '2b7bcb'])
 
 grid.color: e8e8e8
 grid.linewidth: 0.8

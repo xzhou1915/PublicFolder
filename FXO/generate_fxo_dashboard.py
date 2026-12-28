@@ -7,6 +7,7 @@ import argparse
 import html
 import itertools
 import json
+import math
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -16,6 +17,7 @@ import pandas as pd
 
 from plot_fx_option_greeks_dashboard import (
     GREEK_INPUT_COLUMNS,
+    ms,
     net_trades,
     write_html_dashboard,
 )
@@ -45,20 +47,6 @@ NUMERIC_COLUMNS = [
     "Strike",
     *GREEK_INPUT_COLUMNS.values(),
     "PnL",
-]
-PAIR_COLORS = [
-    "#2463eb",
-    "#8b58c7",
-    "#14866d",
-    "#d84b5b",
-    "#d88917",
-    "#0e7490",
-    "#be4b9b",
-    "#56752f",
-    "#6b7280",
-    "#7c3aed",
-    "#0891b2",
-    "#c2410c",
 ]
 EXCHANGE_RATE_API_URL = "https://open.er-api.com/v6/latest/USD"
 
@@ -341,7 +329,7 @@ def build_wow_summary(
 
 
 def format_money(value: float, signed: bool = True) -> str:
-    sign = "+" if signed and value > 0 else "-" if value < 0 else ""
+    sign = "+" if signed and value > 0 else ms.MINUS if value < 0 else ""
     amount = abs(value)
     if amount >= 1_000_000:
         scaled = amount / 1_000_000
@@ -354,6 +342,15 @@ def format_money(value: float, signed: bool = True) -> str:
     return f"{sign}${amount:,.0f}"
 
 
+def value_class(value: float) -> str:
+    """P&L only: blue for a gain, red for a loss. Greeks stay in the text colour."""
+    return "good" if value > 0 else "bad" if value < 0 else ""
+
+
+def day(date: pd.Timestamp, year: bool = False) -> str:
+    return f"{date.day} {date:%b %Y}" if year else f"{date.day} {date:%b}"
+
+
 def choose_date_ticks(dates: list[pd.Timestamp], maximum: int = 6) -> list[pd.Timestamp]:
     if len(dates) <= maximum:
         return dates
@@ -364,98 +361,124 @@ def choose_date_ticks(dates: list[pd.Timestamp], maximum: int = 6) -> list[pd.Ti
     return [dates[index] for index in sorted(indexes)]
 
 
-def line_chart_svg(
-    series: list[tuple[str, str, list[tuple[pd.Timestamp, float]]]],
-    chart_id: str,
-    aria_label: str,
-) -> str:
-    width, height = 980, 355
-    left, right, top, bottom = 92, 26, 24, 54
-    plot_width = width - left - right
-    plot_height = height - top - bottom
-
-    all_points = [point for _, _, points in series for point in points]
-    dates = sorted({date for date, _ in all_points})
-    values = [value for _, value in all_points] + [0.0]
-    min_date, max_date = dates[0], dates[-1]
-    date_span = max((max_date - min_date).total_seconds(), 1.0)
-
-    low, high = min(values), max(values)
-    if low == high:
-        padding = max(abs(low) * 0.2, 1.0)
-    else:
-        padding = (high - low) * 0.1
-    low -= padding
-    high += padding
-
-    def x_position(date: pd.Timestamp) -> float:
-        if min_date == max_date:
-            return left + plot_width / 2
-        elapsed = (date - min_date).total_seconds()
-        return left + elapsed / date_span * plot_width
-
-    def y_position(value: float) -> float:
-        return top + (high - value) / (high - low) * plot_height
-
-    parts = [
-        f'<svg viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="{html.escape(aria_label)}">',
-        f'<defs><clipPath id="{chart_id}-clip"><rect x="{left}" y="{top}" '
-        f'width="{plot_width}" height="{plot_height}"/></clipPath></defs>',
+def money_ticks(low: float, high: float, want: int = 5) -> list[tuple[float, str]]:
+    """Round axis values between low and high, all written in one unit."""
+    raw = (high - low) / want
+    power = 10 ** math.floor(math.log10(raw))
+    step = next(k * power for k in (1, 2, 2.5, 5, 10) if k * power >= raw * 0.999)
+    values = [
+        index * step
+        for index in range(math.ceil(low / step - 1e-9), math.floor(high / step + 1e-9) + 1)
+    ]
+    size = max(abs(low), abs(high))
+    unit, suffix = (1e6, "m") if size >= 1e6 else (1e3, "k") if size >= 1e3 else (1, "")
+    digits = next((d for d in range(3) if abs(step / unit * 10**d - round(step / unit * 10**d)) < 1e-6), 3)
+    return [
+        (value, "0" if value == 0 else ("" if value > 0 else ms.MINUS) + f"${abs(value) / unit:,.{digits}f}{suffix}")
+        for value in values
     ]
 
-    for index in range(5):
-        value = low + (high - low) * index / 4
+
+def spread_labels(wanted: list[float], gap: float, low: float, high: float) -> list[float]:
+    """Move label positions apart until none overlap, keeping their order."""
+    order = sorted(range(len(wanted)), key=lambda index: wanted[index])
+    placed = [0.0] * len(wanted)
+    previous = low - gap
+    for index in order:
+        previous = placed[index] = max(wanted[index], previous + gap)
+    following = high + gap
+    for index in reversed(order):
+        following = placed[index] = min(placed[index], following - gap)
+    return placed
+
+
+def line_chart_svg(
+    series: list[tuple[str, list[tuple[pd.Timestamp, float]]]],
+    aria_label: str,
+    width: int,
+) -> str:
+    """The first series is the point (deep blue), the rest is context (grey).
+
+    Each line carries its name and last value at its end; hovering over a line or its
+    label highlights it.
+    """
+    dates = sorted({date for _, points in series for date, _ in points})
+    if len(dates) == 1:
+        return f'<p class="cap">Only one CobDate ({day(dates[0], True)}), so there is no history yet.</p>'
+    several = len(series) > 1
+    weight = ' style="stroke-width:1.1"' if len(dates) > 100 else ""
+
+    def short(name: str) -> str:
+        return name if len(name) <= 18 else name[:17] + "…"
+
+    ends = [(short(name) if several else "", format_money(points[-1][1])) for name, points in series]
+    gap = 15
+    top, bottom, left = 10, 24, 54
+    right = 14 + max(6.6 * len(name) + (5 if name else 0) + 7.8 * len(value) for name, value in ends)
+    height = max(300, top + bottom + gap * len(series))
+    end, floor = width - right, height - bottom
+
+    values = [value for _, points in series for _, value in points] + [0.0]
+    low, high = min(values), max(values)
+    padding = (high - low) * 0.06 or max(abs(low) * 0.2, 1.0)
+    low, high = low - padding, high + padding
+    span = max((dates[-1] - dates[0]).total_seconds(), 1.0)
+
+    def x_position(date: pd.Timestamp) -> float:
+        return left + 4 + (date - dates[0]).total_seconds() / span * (end - left - 8)
+
+    def y_position(value: float) -> float:
+        return top + (high - value) / (high - low) * (floor - top)
+
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" style="--w:{width}px;max-width:{width * 1.35:.0f}px" role="img" '
+        f'aria-label="{html.escape(aria_label)}">'
+    ]
+    for value, label in money_ticks(low, high):
         y = y_position(value)
+        kind = "zero" if value == 0 else "g"
+        parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{end:.1f}" y2="{y:.1f}" class="{kind}"/>')
+        parts.append(f'<text x="{left - 7}" y="{y + 4:.1f}" text-anchor="end">{label}</text>')
+    parts.append(f'<line x1="{left}" y1="{top}" x2="{left}" y2="{floor}" class="ax"/>')
+    parts.append(f'<line x1="{left}" y1="{floor}" x2="{end:.1f}" y2="{floor}" class="ax"/>')
+    ticks = choose_date_ticks(dates, max(2, int((end - left) // 62)))
+    for index, date in enumerate(ticks):
+        anchor = "middle" if 0 < index < len(ticks) - 1 else "start" if index == 0 else "end"
         parts.append(
-            f'<line x1="{left}" y1="{y:.2f}" x2="{width-right}" y2="{y:.2f}" '
-            'class="pnl-grid-line"/>'
-        )
-        parts.append(
-            f'<text x="{left-12}" y="{y+4:.2f}" text-anchor="end" '
-            f'class="pnl-axis-label">{html.escape(format_money(value, signed=False))}</text>'
+            f'<text x="{x_position(date):.1f}" y="{height - 7}" text-anchor="{anchor}">{day(date)}</text>'
         )
 
-    zero_y = y_position(0)
-    parts.append(
-        f'<line x1="{left}" y1="{zero_y:.2f}" x2="{width-right}" '
-        f'y2="{zero_y:.2f}" class="pnl-zero-line"/>'
+    label_y = spread_labels(
+        [y_position(points[-1][1]) for _, points in series], gap, top + 4, floor - 2
     )
-
-    for date in choose_date_ticks(dates):
-        x = x_position(date)
-        parts.append(
-            f'<line x1="{x:.2f}" y1="{top}" x2="{x:.2f}" y2="{height-bottom}" '
-            'class="pnl-grid-line"/>'
-        )
-        parts.append(
-            f'<text x="{x:.2f}" y="{height-bottom+25}" text-anchor="middle" '
-            f'class="pnl-axis-label">{date:%d %b}</text>'
-        )
-
-    parts.append(f'<g clip-path="url(#{chart_id}-clip)">')
-    for name, color, points in series:
-        coordinates = [
-            (x_position(date), y_position(value), date, value)
-            for date, value in points
-        ]
+    lines = []
+    for index, (name, points) in enumerate(series):
+        spots = [(x_position(date), y_position(value), date, value) for date, value in points]
         path = " ".join(
-            f"{'M' if index == 0 else 'L'} {x:.2f} {y:.2f}"
-            for index, (x, y, _, _) in enumerate(coordinates)
+            f"{'L' if position else 'M'}{x:.1f} {y:.1f}" for position, (x, y, _, _) in enumerate(spots)
         )
-        parts.append(
-            f'<path d="{path}" fill="none" stroke="{color}" '
-            'stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>'
+        x, y = spots[-1][:2]
+        label, amount = ends[index]
+        text = f"{html.escape(label)} " if label else ""
+        # Wide invisible dots carry the hover text for every date.
+        hits = "".join(
+            f'<circle cx="{px:.1f}" cy="{py:.1f}" r="7" class="hit" '
+            f'data-tip="{html.escape(f"{name}, {day(date, True)}: {format_money(value)}")}"/>'
+            for px, py, date, value in spots
         )
-        for x, y, date, value in coordinates:
-            tooltip = html.escape(
-                f"{date:%Y-%m-%d} · {name} · {format_money(value)}"
+        lines.append(
+            f'<g class="ln{"" if index else " on"}"><path d="{path}"{weight if index else ""}/>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{3 if several else 4}"/>'
+            + (
+                f'<line x1="{x + 4:.1f}" y1="{y:.1f}" x2="{end + 8:.1f}" y2="{label_y[index]:.1f}"/>'
+                if abs(label_y[index] - y) > 2
+                else ""
             )
-            parts.append(
-                f'<circle cx="{x:.2f}" cy="{y:.2f}" r="2.6" fill="{color}" '
-                f'class="pnl-point"><title>{tooltip}</title></circle>'
-            )
-    parts.append("</g></svg>")
+            + f'<text x="{end + 11:.1f}" y="{label_y[index] + 4:.1f}">{text}<tspan>{amount}</tspan></text>'
+            f"{hits}</g>"
+        )
+    parts.extend(reversed(lines))  # the blue line is drawn last, on top
+    parts.append("</svg>")
     return "\n".join(parts)
 
 
@@ -1128,6 +1151,56 @@ def print_structure_grouping_log(structures: list[dict]) -> None:
     )
 
 
+def build_headline(
+    book_history: pd.DataFrame,
+    pair_history: pd.DataFrame,
+    netted: pd.DataFrame,
+    as_of: pd.Timestamp,
+) -> dict:
+    """The page title states the result; the key numbers follow in one row."""
+    comparison_date, current, change, contributors = build_wow_summary(book_history, pair_history)
+    colour = {"good": ms.BLUE, "bad": ms.RED, "": ms.INK}
+    stats = [(f"YTD P&amp;L {format_money(current)}", colour[value_class(current)])]
+    if change is None:
+        title = f"Book YTD P&L {format_money(current)}"
+        stats.append(("WoW n/a <small>no earlier CobDate</small>", ms.MUTED))
+    else:
+        since = day(comparison_date)
+        if change == 0:
+            title = f"Book flat since {since}, YTD P&L {format_money(current)}"
+        else:
+            leader = max((item for item in contributors if item[2] * change > 0), key=lambda item: abs(item[2]))
+            title = (
+                f"Book {'up' if change > 0 else 'down'} {format_money(abs(change), signed=False)} since {since}, "
+                f"led by {leader[0]} ({format_money(leader[2])})"
+            )
+        stats.append((f"WoW {format_money(change)} <small>vs {since}</small>", colour[value_class(change)]))
+    for greek in ("Delta", "Gamma", "Vega", "Theta"):
+        stats.append((f"{greek} {format_money(float(netted[f'Net{greek}'].sum()))}", ms.INK))
+    start = pd.Timestamp(book_history["CobDate"].min())
+    return {
+        "title": title,
+        "subtitle": f"FX options | YTD P&L from {day(start, True)}, payoffs and net Greeks by pair, USD | "
+        f"as of {day(as_of, True)}",
+        "stats": stats,
+    }
+
+
+def add_to_page(output: Path, css: str, section: str, notes: str, script: str = "") -> None:
+    """Append one section to the page, with its style, its notes at the bottom and its script."""
+    document = output.read_text(encoding="utf-8")
+    for hook, text in (
+        ("</style>", css + "</style>"),
+        ("<!--SECTIONS-->", section + "\n<!--SECTIONS-->"),
+        ("<!--NOTES-->", notes + "\n<!--NOTES-->"),
+        ("</body>", script + "</body>"),
+    ):
+        if hook not in document:
+            raise RuntimeError(f"Could not locate the page hook {hook}")
+        document = document.replace(hook, text, 1)
+    output.write_text(document, encoding="utf-8")
+
+
 def inject_structure_analysis(
     output: Path,
     trades: pd.DataFrame,
@@ -1179,203 +1252,218 @@ def inject_structure_analysis(
                 f"a {quote or 'quote-currency'} per USD conversion rate is unavailable"
             )
 
-    def value_class(value: float) -> str:
-        return "pnl-positive" if value > 0 else "pnl-negative" if value < 0 else ""
+    def money_cells(item: dict) -> str:
+        kind = f" {value_class(item['pnl'])}" if value_class(item["pnl"]) else ""
+        return f'<td class="num{kind}">{format_money(item["pnl"])}</td>' + "".join(
+            f'<td class="num">{format_money(item[greek])}</td>'
+            for greek in ("delta", "gamma", "vega", "theta")
+        )
+
+    def notional_text(leg: dict) -> str:
+        if leg["notional"] is None:
+            return "N/A"
+        return f"{leg['notional']:,.0f} {html.escape(leg['notionalCcy'])}"
+
+    def list_cell(text: str, separator: str, summary=None) -> str:
+        """A list wraps between its items; more than four become a summary, with the list in the hover text."""
+        items = text.split(separator)
+        if len(items) > 4 and summary:
+            full = html.escape("\n".join(items))
+            return f'<td class="many" data-tip="{full}">' + " ".join(
+                f"<span>{html.escape(part)}</span>" for part in summary(items)
+            ) + "</td>"
+        return '<td class="many">' + separator.join(f"<span>{html.escape(item)}</span>" for item in items) + "</td>"
+
+    def strike_range(legs: list[dict]) -> list[str]:
+        strikes = [leg["strike"] for leg in legs]
+        return [f"{len(strikes)} strikes,", f"{min(strikes):g} to {max(strikes):g}"]
 
     rows = []
     for structure in structures:
-        confidence_class = structure["confidence"].lower()
         leg_rows = "".join(
             "<tr>"
             f"<td>{html.escape(leg.get('componentLabel', structure['label']))}</td>"
             f"<td>{html.escape(leg['uniqueId'])}</td>"
-            f"<td><strong>{html.escape(leg['sideLabel'])} {html.escape(leg['optionType'])}</strong></td>"
+            f"<td>{html.escape(leg['sideLabel'])} {html.escape(leg['optionType'])}</td>"
             f'<td class="num">{leg["strike"]:g}</td>'
-            f'<td class="num">'
-            f"{'N/A' if leg['notional'] is None else f'{leg['notional']:,.0f} {html.escape(leg['notionalCcy'])}'}"
-            "</td>"
+            f'<td class="num">{notional_text(leg)}</td>'
             f"<td>{html.escape(leg['expiry'])}</td>"
             f"<td>{html.escape(leg['shore'])}</td>"
-            f'<td class="num {value_class(leg["pnl"])}">{html.escape(format_money(leg["pnl"]))}</td>'
-            f'<td class="num {value_class(leg["delta"])}">{html.escape(format_money(leg["delta"]))}</td>'
-            f'<td class="num {value_class(leg["gamma"])}">{html.escape(format_money(leg["gamma"]))}</td>'
-            f'<td class="num {value_class(leg["vega"])}">{html.escape(format_money(leg["vega"]))}</td>'
-            f'<td class="num {value_class(leg["theta"])}">{html.escape(format_money(leg["theta"]))}</td>'
-            "</tr>"
+            f"{money_cells(leg)}</tr>"
             for leg in structure["legs"]
-        )
-        leg_details = (
-            '<div class="structure-leg-table-wrap"><table class="structure-leg-table">'
-            "<thead><tr><th>Component</th><th>Unique ID</th><th>Leg</th>"
-            '<th class="num">Strike</th><th class="num">Notional</th><th>Expiry</th><th>Shore</th>'
-            '<th class="num">P&amp;L</th><th class="num">Delta</th>'
-            '<th class="num">Gamma</th><th class="num">Vega</th>'
-            f'<th class="num">Theta</th></tr></thead><tbody>{leg_rows}</tbody></table></div>'
         )
         rows.append(
             f'<tr class="structure-row" data-structure-id="{structure["id"]}" '
-            'tabindex="0" role="button">'
-            f'<td><strong>{html.escape(structure["label"])}</strong></td>'
+            'tabindex="0" role="button" aria-expanded="false">'
+            f'<td>{html.escape(structure["label"])}</td>'
             f'<td>{html.escape(structure["pair"])}</td>'
-            f'<td>{html.escape(structure["expiry"])}</td>'
-            f'<td>{html.escape(structure["strikes"])}</td>'
-            f'<td>{html.escape(structure["ratio"])}</td>'
-            f'<td class="num {value_class(structure["pnl"])}">{html.escape(format_money(structure["pnl"]))}</td>'
-            f'<td class="num {value_class(structure["delta"])}">{html.escape(format_money(structure["delta"]))}</td>'
-            f'<td class="num {value_class(structure["gamma"])}">{html.escape(format_money(structure["gamma"]))}</td>'
-            f'<td class="num {value_class(structure["vega"])}">{html.escape(format_money(structure["vega"]))}</td>'
-            f'<td class="num {value_class(structure["theta"])}">{html.escape(format_money(structure["theta"]))}</td>'
-            f'<td><span class="structure-confidence {confidence_class}">{html.escape(structure["confidence"])}</span></td>'
+            f"{list_cell(structure['expiry'], ' / ', lambda items: [f'{len(items)} dates,', items[0], f'to {items[-1]}'])}"
+            f"{list_cell(structure['strikes'], ' / ', lambda items: strike_range(structure['legs']))}"
+            f"{list_cell(structure['ratio'].replace(' : ', ':'), ':', lambda items: ['see legs'])}"
+            f"{money_cells(structure)}"
+            f'<td class="conf {structure["confidence"].lower()}">{html.escape(structure["confidence"])}</td>'
             "</tr>"
-            f'<tr class="structure-leg-row" data-structure-detail="{structure["id"]}" hidden>'
-            f'<td colspan="11">{leg_details}</td></tr>'
+            f'<tr class="legs" data-structure-detail="{structure["id"]}" hidden>'
+            '<td colspan="11"><div class="wrap"><table><thead><tr><th>Component</th><th>Unique ID</th><th>Leg</th>'
+            '<th class="num">Strike</th><th class="num">Notional</th><th>Expiry</th><th>Shore</th>'
+            '<th class="num">P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th>'
+            f'<th class="num">Vega</th><th class="num">Theta</th></tr></thead><tbody>{leg_rows}</tbody></table></div></td></tr>'
         )
 
     if not rows:
         rows.append(
-            '<tr><td colspan="11" class="structure-empty">'
-            "No current option positions are available for structure inference.</td></tr>"
+            '<tr><td colspan="11">No current option positions are available for structure inference.</td></tr>'
         )
 
     css = """
-.structure-section{margin:0 0 24px}.structure-section-head{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin:0 0 12px}
-.structure-section-head h2{margin:0;font-size:21px}.structure-section-head p{margin:4px 0 0;color:var(--muted);font-size:12px}
-.structure-layout{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(420px,.85fr);gap:18px;align-items:start}
-.structure-card{background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 4px 14px rgba(23,49,81,.05)}
-.structure-table-wrap{max-height:520px;overflow:auto}.structure-table{font-size:11px}.structure-table th{font-size:10px;cursor:default}
-.structure-table td{padding:9px 10px}.structure-table td.num{font-size:12px;font-weight:600}
-.structure-row{cursor:pointer}.structure-row.selected td{background:#eaf2ff}.structure-row:focus-visible{outline:2px solid #2463eb;outline-offset:-2px}
-.structure-leg-row>td{padding:10px 12px;background:#f4f7fb}.structure-leg-table-wrap{overflow-x:auto;border:1px solid #d7e0e9;border-radius:8px;background:#fff}
-.structure-leg-table{width:100%;min-width:1050px;border-collapse:collapse;font-size:10px}.structure-leg-table th{position:static;padding:7px 8px;background:#edf3f9;color:var(--muted);font-size:9px;white-space:nowrap;cursor:default}
-.structure-leg-table td{padding:7px 8px;background:#fff;border-bottom:1px solid #e8edf2;white-space:nowrap}.structure-leg-table tbody tr:last-child td{border-bottom:0}.structure-leg-table td.num{font-size:11px;font-weight:600}
-.structure-leg-table td:first-child{max-width:210px;white-space:normal;line-height:1.35}.structure-confidence{display:inline-block;padding:4px 7px;border-radius:999px;font-size:10px;font-weight:700}
-.structure-confidence.high{color:#0d6a54;background:#dff5ed}.structure-confidence.medium,.structure-confidence.low{color:#8a5500;background:#fff1d3}
-.structure-confidence.ambiguous{color:#9b2c3d;background:#fde7ea}.structure-empty{text-align:center;color:var(--muted)}
-.payoff-card{padding:15px}.payoff-card h3{margin:0;font-size:17px}.payoff-meta{margin:5px 0 10px;color:var(--muted);font-size:11px}
-.payoff-card svg{display:block;width:100%;height:auto}.payoff-grid{stroke:#e7ecf2;stroke-width:1}.payoff-zero{stroke:#8796a7;stroke-width:1.2}
-.payoff-strike{stroke:#d88917;stroke-width:1;stroke-dasharray:4 4}.payoff-line{fill:none;stroke:#2463eb;stroke-width:2.7;stroke-linecap:round;stroke-linejoin:round}
-.payoff-spot{stroke:#111827;stroke-width:1.8;stroke-dasharray:6 4}.payoff-spot-label{fill:#111827;font-size:10px;font-weight:700}
-.payoff-axis{fill:#687789;font-size:10px}.payoff-strike-label{fill:#9a5d05;font-size:9px;font-weight:700}
-.payoff-unavailable{display:flex;min-height:260px;align-items:center;justify-content:center;padding:24px;text-align:center;color:var(--muted);font-size:13px;line-height:1.5}
-.structure-note{padding:10px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:11px;line-height:1.45}
-@media(max-width:1200px){.structure-layout{grid-template-columns:1fr}}
+.payoffs{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:34px 40px;align-items:start;margin-top:12px}
+.payoffs>*{min-width:0}
+.pick{position:sticky;top:16px}
+.payoffs>.wrap>table{font-size:13px}
+.payoffs th,.payoffs td{padding-left:6px;padding-right:6px}
+.structure-row{cursor:pointer}
+.structure-row td:first-child,.many{white-space:normal}
+.structure-row td:first-child{min-width:120px}
+.many span{white-space:nowrap}
+.structure-row.selected,.structure-row.selected:hover{background:var(--wash)}
+.structure-row.selected td:first-child{font-weight:700;color:var(--accent)}
+.structure-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.structure-row td:first-child,.payoffs>.wrap>table>thead th:first-child{padding-left:6px}
+.legs:hover{background:none}
+.legs .wrap{contain:inline-size}
+.legs>td{padding:2px 0 14px 18px;white-space:normal;border-bottom-color:var(--axis)}
+.legs table{font-size:12px}
+.legs th,.legs td{padding-top:5px;padding-bottom:5px}
+.legs th{box-shadow:inset 0 -1px 0 var(--grid)}
+.conf{color:var(--muted)}.conf.medium{color:var(--ink)}.conf.low{color:var(--ink);font-weight:700}.conf.ambiguous{color:var(--red);font-weight:700}
+#payoffChart svg{overflow:hidden}
+#payoffChart .k{stroke:var(--plain);stroke-dasharray:4 3}
+#payoffChart .spot{stroke:var(--ink);stroke-width:1.5;stroke-dasharray:6 4}
+#payoffChart .line{fill:none;stroke:var(--accent);stroke-width:2.4;stroke-linejoin:round}
+#payoffChart .st{fill:var(--ink);font-weight:700}
+#payoffChart .none{min-height:240px;display:flex;align-items:center;color:var(--muted)}
+@media(max-width:1200px){.payoffs{grid-template-columns:minmax(0,1fr)}.pick{position:static}}
 """
-    markup = f"""
-<section class="structure-section">
-  <div class="structure-section-head">
-    <div><h2>Currency-pair option payoffs</h2><p>One combined structure and payoff per currency pair · Click a row to inspect its legs</p></div>
+    section = f"""
+<section class="part">
+  <header><h2>Option payoffs by currency pair</h2></header>
+  <p class="cap">One combined structure per pair. Click a row for its legs and payoff</p>
+  <div class="payoffs">
+    <div class="wrap"><table><thead><tr><th>Structure</th><th>Pair</th><th>Expiry</th><th>Strikes</th><th>Ratio</th><th class="num">P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Confidence</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+    <div class="pick"><h2 id="payoffTitle">Terminal payoff</h2><p class="cap" id="payoffMeta">Select a structure</p><div id="payoffChart"></div></div>
   </div>
-  <div class="structure-layout">
-    <article class="structure-card">
-      <div class="structure-table-wrap"><table class="structure-table"><thead><tr><th>Structure</th><th>Pair</th><th>Expiry</th><th>Strikes</th><th>Ratio</th><th class="num">Current P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Confidence</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
-      <div class="structure-note">Components are inferred using pair, expiry, shore, notional currency, option type, signed risks, strikes, and notionals, then consolidated into one payoff per currency pair.</div>
-    </article>
-    <article class="structure-card payoff-card">
-      <h3 id="payoffTitle">Terminal payoff</h3>
-      <div id="payoffMeta" class="payoff-meta">Select a structure</div>
-      <div id="payoffChart"></div>
-      <div class="structure-note">Terminal intrinsic payoff before premium, reported in USD. USD-base pairs are converted at each scenario terminal rate; cross-currency quote payoffs use the latest indicative quote-currency per USD rate. Current MTM P&amp;L is shown separately and is not added to the curve. When expiries differ, this is a combined terminal-rate scenario rather than a same-date expiry payoff. Indicative daily rates by <a href="https://www.exchangerate-api.com" target="_blank" rel="noopener noreferrer">Exchange Rate API</a>.</div>
-    </article>
-  </div>
-</section>
-"""
+</section>"""
+    notes = (
+        "<p>Structures: components are inferred using pair, expiry, shore, notional currency, option type, signed risks, "
+        "strikes and notionals, then consolidated into one payoff per currency pair.</p>"
+        "<p>Payoffs: terminal intrinsic payoff before premium, in USD. USD-base pairs are converted at each scenario "
+        "terminal rate; cross-currency quote payoffs use the latest indicative quote-currency per USD rate. Current MTM "
+        "P&amp;L is shown separately and is not added to the curve. When expiries differ, this is a combined terminal-rate "
+        "scenario rather than a same-date expiry payoff. Spot and conversion rates: indicative daily rates by "
+        '<a href="https://www.exchangerate-api.com" target="_blank" rel="noopener noreferrer">Exchange Rate API</a>'
+        f"{', updated ' + html.escape(rate_as_of) if rate_as_of else ''}.</p>"
+    )
     safe_json = json.dumps(structures, ensure_ascii=False).replace("</", "<\\/")
     script = r"""
 <script>
 const FXO_STRUCTURES=__STRUCTURE_JSON__;
 (function(){
-  function compact(value){
-    var absolute=Math.abs(value),units=absolute>=1e9?[1e9,"bn"]:absolute>=1e6?[1e6,"m"]:absolute>=1e3?[1e3,"k"]:[1,""];
-    var digits=absolute/units[0]>=100?0:1;
-    return (value<0?"−":"")+String.fromCharCode(36)+(absolute/units[0]).toFixed(digits)+units[1];
+  let current=null;
+  const $=id=>document.getElementById(id);
+  // Round axis values between low and high
+  function ticks(low,high,want){
+    const raw=(high-low)/want,power=10**Math.floor(Math.log10(raw));
+    const step=[1,2,2.5,5,10].map(k=>k*power).find(s=>s>=raw*.999),out=[];
+    for(let i=Math.ceil(low/step-1e-9);i<=high/step+1e-9;i+=1)out.push(i*step);
+    return {step,out};
+  }
+  function money(value,step,size){
+    if(Math.abs(value)<step/1e6)return "0";
+    const [unit,suffix]=size>=1e9?[1e9,"bn"]:size>=1e6?[1e6,"m"]:size>=1e3?[1e3,"k"]:[1,""];
+    const digits=[0,1,2].find(d=>Math.abs(step/unit*10**d-Math.round(step/unit*10**d))<1e-6)??3;
+    return (value<0?"\u2212":"")+"$"+(Math.abs(value)/unit).toFixed(digits)+suffix;
   }
   function formatRate(value){
-    var digits=value<1?5:value<10?4:value<100?3:2;
+    const digits=value<1?5:value<10?4:value<100?3:2;
     return value.toFixed(digits).replace(/0+$/,"").replace(/\.$/,"");
   }
-  function renderPayoff(id){
-    var structure=FXO_STRUCTURES.find(function(item){return item.id===id});
+  function dayOf(text){
+    const date=new Date(text);
+    return isNaN(date)?text:date.toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"});
+  }
+  function renderPayoff(){
+    const structure=FXO_STRUCTURES.find(item=>item.id===current),chart=$("payoffChart");
     if(!structure)return;
-    var hasSpot=Number.isFinite(structure.spotRate)&&structure.spotRate>0;
-    document.getElementById("payoffTitle").textContent=structure.label+" · "+structure.pair;
-    var chart=document.getElementById("payoffChart"),conversionDescription="";
-    if(structure.usdPayoffMode==="terminal")conversionDescription=" · "+structure.payoutCurrency+" converted at each terminal "+structure.pair+" rate";
-    else if(structure.usdPayoffMode==="spot")conversionDescription=" · "+structure.payoutCurrency+" converted at "+formatRate(structure.usdQuotePerUsd)+" "+structure.payoutCurrency+" per USD · "+structure.usdConversionSource+" as of "+structure.usdConversionAsOf;
+    const hasSpot=Number.isFinite(structure.spotRate)&&structure.spotRate>0;
+    $("payoffTitle").textContent=structure.pair+", "+structure.label;
     if(!structure.usdPayoffMode){
-      document.getElementById("payoffMeta").textContent="Expiry: "+structure.expiry+" · USD payoff unavailable";
-      chart.innerHTML='<div class="payoff-unavailable">USD payoff unavailable: '+structure.usdPayoffUnavailableReason+'.</div>';
+      $("payoffMeta").textContent="Expiry "+structure.expiry.replaceAll(" / ",", ");
+      chart.innerHTML='<div class="none"></div>';
+      chart.firstChild.textContent="USD payoff unavailable: "+structure.usdPayoffUnavailableReason+".";
       return;
     }
-    document.getElementById("payoffMeta").textContent="Expiry: "+structure.expiry+" · Actual payoff in USD"+conversionDescription+(hasSpot?" · Spot "+formatRate(structure.spotRate)+" · "+structure.spotSource+" as of "+structure.spotAsOf:" · Daily pair rate unavailable");
-    var strikes=structure.legs.map(function(leg){return leg.strike});
-    var anchors=hasSpot?strikes.concat([structure.spotRate]):strikes;
-    var minimum=Math.min.apply(null,anchors),maximum=Math.max.apply(null,anchors),span=Math.max(maximum-minimum,Math.abs(minimum)*0.12,0.01);
-    var low=Math.max(0,minimum-span*.75),high=maximum+span*.75,points=[];
-    for(var index=0;index<=120;index+=1){
-      var terminal=low+(high-low)*index/120,quotePayoff=0;
-      structure.legs.forEach(function(leg){
-        var intrinsic=leg.optionType==="Call"?Math.max(terminal-leg.strike,0):Math.max(leg.strike-terminal,0);
+    const conversion=structure.usdPayoffMode==="terminal"?"; "+structure.payoutCurrency+" converted at each terminal rate":
+      structure.usdPayoffMode==="spot"?"; converted at "+formatRate(structure.usdQuotePerUsd)+" "+structure.payoutCurrency+" per USD ("+dayOf(structure.usdConversionAsOf)+")":"";
+    const expiries=structure.expiry.split(" / ");
+    $("payoffMeta").textContent="Payoff in USD, "+(expiries.length>1?expiries.length+" expiries from "+expiries[0]+" to "+expiries[expiries.length-1]:"expiry "+structure.expiry)+conversion+(hasSpot?". Spot as of "+dayOf(structure.spotAsOf):". Spot rate unavailable");
+    const strikes=structure.legs.map(leg=>leg.strike),anchors=hasSpot?strikes.concat([structure.spotRate]):strikes;
+    const minimum=Math.min(...anchors),maximum=Math.max(...anchors),span=Math.max(maximum-minimum,Math.abs(minimum)*.12,.01);
+    const low=Math.max(0,minimum-span*.75),high=maximum+span*.75,points=[];
+    for(let index=0;index<=120;index+=1){
+      const terminal=low+(high-low)*index/120;let quotePayoff=0;
+      structure.legs.forEach(leg=>{
+        const intrinsic=leg.optionType==="Call"?Math.max(terminal-leg.strike,0):Math.max(leg.strike-terminal,0);
         quotePayoff+=leg.side*leg.payoffWeight*intrinsic;
       });
-      var payoff=structure.usdPayoffMode==="direct"?quotePayoff:structure.usdPayoffMode==="terminal"?(terminal>0?quotePayoff/terminal:null):quotePayoff/structure.usdQuotePerUsd;
+      const payoff=structure.usdPayoffMode==="direct"?quotePayoff:structure.usdPayoffMode==="terminal"?(terminal>0?quotePayoff/terminal:null):quotePayoff/structure.usdQuotePerUsd;
       if(Number.isFinite(payoff))points.push([terminal,payoff]);
     }
-    var values=points.map(function(point){return point[1]}).concat([0]),minY=Math.min.apply(null,values),maxY=Math.max.apply(null,values),pad=Math.max((maxY-minY)*.12,Math.max(Math.abs(minY),Math.abs(maxY))*0.08,1e-9);
-    minY-=pad;maxY+=pad;
-    var width=720,height=360,left=78,right=24,top=24,bottom=52,plotWidth=width-left-right,plotHeight=height-top-bottom;
-    function x(value){return left+(value-low)/(high-low)*plotWidth}
-    function y(value){return top+(maxY-value)/(maxY-minY)*plotHeight}
-    var svg=['<svg viewBox="0 0 '+width+' '+height+'" role="img" aria-label="Terminal payoff in USD against terminal FX rate">'];
-    svg.push('<text class="payoff-axis" x="'+left+'" y="13">USD payoff</text>');
-    for(var tick=0;tick<5;tick+=1){
-      var yValue=minY+(maxY-minY)*tick/4,yPos=y(yValue);
-      svg.push('<line class="payoff-grid" x1="'+left+'" y1="'+yPos+'" x2="'+(width-right)+'" y2="'+yPos+'"/>');
-      svg.push('<text class="payoff-axis" x="'+(left-9)+'" y="'+(yPos+4)+'" text-anchor="end">'+compact(yValue)+'</text>');
-    }
-    for(var xTick=0;xTick<5;xTick+=1){
-      var xValue=low+(high-low)*xTick/4,xPos=x(xValue);
-      svg.push('<text class="payoff-axis" x="'+xPos+'" y="'+(height-19)+'" text-anchor="middle">'+xValue.toFixed(Math.abs(xValue)<10?4:2).replace(/0+$/,"").replace(/\.$/,"")+'</text>');
-    }
-    svg.push('<line class="payoff-zero" x1="'+left+'" y1="'+y(0)+'" x2="'+(width-right)+'" y2="'+y(0)+'"/>');
-    Array.from(new Set(strikes)).sort(function(a,b){return a-b}).forEach(function(strike){
-      var xPos=x(strike);svg.push('<line class="payoff-strike" x1="'+xPos+'" y1="'+top+'" x2="'+xPos+'" y2="'+(height-bottom)+'"/>');
-      svg.push('<text class="payoff-strike-label" x="'+xPos+'" y="'+(top+10)+'" text-anchor="middle">K '+strike+'</text>');
+    const values=points.map(point=>point[1]).concat([0]);let minY=Math.min(...values),maxY=Math.max(...values);
+    const pad=Math.max((maxY-minY)*.08,1e-9);minY-=pad;maxY+=pad;
+    const width=Math.max(chart.clientWidth,300),left=58,right=10,x=value=>left+(value-low)/(high-low)*(width-left-right);
+    // Strike and spot labels share the top; close ones move to the next line
+    const marks=Array.from(new Set(strikes)).map(k=>({at:x(k),text:"K "+formatRate(k)}));
+    if(hasSpot)marks.push({at:x(structure.spotRate),text:"Spot "+formatRate(structure.spotRate),spot:true});
+    marks.sort((a,b)=>a.at-b.at);const lanes=[];
+    marks.forEach(mark=>{
+      const half=mark.text.length*3.5+4;mark.tx=Math.min(Math.max(mark.at,half),width-half);
+      let lane=lanes.findIndex(edge=>edge<=mark.tx-half);if(lane<0)lane=lanes.length;
+      lanes[lane]=mark.tx+half;mark.lane=lane;
     });
-    if(hasSpot){
-      var spotX=x(structure.spotRate);
-      svg.push('<line class="payoff-spot" x1="'+spotX+'" y1="'+top+'" x2="'+spotX+'" y2="'+(height-bottom)+'"/>');
-      svg.push('<text class="payoff-spot-label" x="'+spotX+'" y="'+(height-bottom-8)+'" text-anchor="middle">Spot '+formatRate(structure.spotRate)+'</text>');
-    }
-    var path=points.map(function(point,index){return(index===0?"M ":"L ")+x(point[0]).toFixed(2)+" "+y(point[1]).toFixed(2)}).join(" ");
-    svg.push('<path class="payoff-line" d="'+path+'"/>');
-    svg.push('<text class="payoff-axis" x="'+(left+plotWidth/2)+'" y="'+(height-3)+'" text-anchor="middle">Terminal '+structure.pair+' rate</text>');
-    svg.push('</svg>');
+    const top=8+lanes.length*15,bottom=42,height=top+290+bottom,floor=height-bottom,y=value=>top+(maxY-value)/(maxY-minY)*290;
+    const svg=['<svg viewBox="0 0 '+width+' '+height+'" height="'+height+'" role="img" aria-label="Terminal payoff in USD against terminal FX rate">'];
+    const vertical=ticks(minY,maxY,6),size=Math.max(Math.abs(minY),Math.abs(maxY));
+    vertical.out.forEach(v=>{
+      svg.push('<line class="'+(Math.abs(v)<vertical.step/1e6?"zero":"g")+'" x1="'+left+'" y1="'+y(v)+'" x2="'+(width-right)+'" y2="'+y(v)+'"/>');
+      svg.push('<text x="'+(left-7)+'" y="'+(y(v)+4)+'" text-anchor="end">'+money(v,vertical.step,size)+'</text>');
+    });
+    const across=ticks(low,high,Math.max(3,Math.floor((width-left)/85)));
+    across.out.forEach(v=>svg.push('<text x="'+x(v)+'" y="'+(floor+17)+'" text-anchor="middle">'+formatRate(v)+'</text>'));
+    svg.push('<line class="ax" x1="'+left+'" y1="'+top+'" x2="'+left+'" y2="'+floor+'"/><line class="ax" x1="'+left+'" y1="'+floor+'" x2="'+(width-right)+'" y2="'+floor+'"/>');
+    marks.forEach(mark=>{
+      const from=12+mark.lane*15;
+      svg.push('<line class="'+(mark.spot?"spot":"k")+'" x1="'+mark.at+'" y1="'+(from+4)+'" x2="'+mark.at+'" y2="'+floor+'"/>');
+    });
+    marks.forEach(mark=>svg.push('<text class="halo'+(mark.spot?" st":"")+'" x="'+mark.tx+'" y="'+(12+mark.lane*15)+'" text-anchor="middle">'+mark.text+'</text>'));
+    svg.push('<path class="line" d="'+points.map((point,index)=>(index?"L":"M")+x(point[0]).toFixed(1)+" "+y(point[1]).toFixed(1)).join(" ")+'"/>');
+    svg.push('<text x="'+((left+width-right)/2)+'" y="'+(height-6)+'" text-anchor="middle">'+structure.pair+' at expiry</text></svg>');
     chart.innerHTML=svg.join("");
   }
   function selectStructure(row){
-    document.querySelectorAll(".structure-row").forEach(function(item){item.classList.toggle("selected",item===row)});
-    document.querySelectorAll(".structure-leg-row").forEach(function(item){item.hidden=item.dataset.structureDetail!==row.dataset.structureId});
-    renderPayoff(row.dataset.structureId);
+    document.querySelectorAll(".structure-row").forEach(item=>{item.classList.toggle("selected",item===row);item.setAttribute("aria-expanded",item===row)});
+    document.querySelectorAll(".legs").forEach(item=>{item.hidden=item.dataset.structureDetail!==row.dataset.structureId});
+    current=row.dataset.structureId;renderPayoff();
   }
-  document.querySelectorAll(".structure-row").forEach(function(row){
-    row.addEventListener("click",function(){selectStructure(row)});
-    row.addEventListener("keydown",function(event){if(event.key==="Enter"||event.key===" "){event.preventDefault();selectStructure(row)}});
+  document.querySelectorAll(".structure-row").forEach(row=>{
+    row.addEventListener("click",()=>selectStructure(row));
+    row.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" "){event.preventDefault();selectStructure(row)}});
   });
-  var first=document.querySelector(".structure-row");if(first)selectStructure(first);
+  window.addEventListener("resize",renderPayoff);
+  const first=document.querySelector(".structure-row");if(first)selectStructure(first);
 })();
 </script>
 """.replace("__STRUCTURE_JSON__", safe_json)
-
-    document = output.read_text(encoding="utf-8")
-    if "</style>" not in document:
-        raise RuntimeError("Could not locate dashboard style hook")
-    document = document.replace("</style>", css + "\n</style>", 1)
-    chart_hook = '<section class="chart-grid"><article class="chart-card"><h2>Delta</h2>'
-    if chart_hook not in document:
-        raise RuntimeError("Could not locate dashboard chart hook")
-    document = document.replace(chart_hook, markup + "\n" + chart_hook, 1)
-    document = document.replace("</body>", script + "\n</body>", 1)
-    output.write_text(document, encoding="utf-8")
+    add_to_page(output, css + "#payoffChart .halo{paint-order:stroke;stroke:#fff;stroke-width:4px}\n", section, notes, script)
     return components
 
 
@@ -1390,7 +1478,6 @@ def inject_ytd_pnl(
         (pd.Timestamp(row.CobDate), float(row.YtdPnL))
         for row in book_history.itertuples()
     ]
-    latest_book = book_points[-1][1]
     comparison_date, current_pnl, wow_change, contributors = build_wow_summary(
         book_history, pair_history
     )
@@ -1441,14 +1528,30 @@ def inject_ytd_pnl(
         if abs(portfolio_wow_total - wow_change) > wow_tolerance:
             raise RuntimeError("Portfolio WoW P&L does not match whole-book WoW")
 
-    def value_class(value: float) -> str:
-        return (
-            "pnl-positive"
-            if value > 0
-            else "pnl-negative"
-            if value < 0
+    def change_cell(change: float | None, column: list[float], bar: bool = True) -> str:
+        """A bar from zero with its value at the end; column holds all changes, for the scale."""
+        if change is None:
+            return "<td>N/A</td>"
+        low, high = min([0.0, *column]), max([0.0, *column])
+        span = (high - low) or 1.0
+        zero, end = -low / span * 100, (change - low) / span * 100 if bar else -low / span * 100
+        colour = "var(--red)" if change < 0 else "var(--blue)" if change > 0 else "var(--muted)"
+        side = f"right:calc({100 - end:.1f}% + 5px)" if change < 0 else f"left:calc({end:.1f}% + 5px)"
+        strip = (
+            f'<i style="left:{min(zero, end):.1f}%;width:{abs(end - zero):.1f}%;background:{colour}"></i>'
+            if bar
             else ""
         )
+        # The labels hang over the ends of the scale, into the margins.
+        return (
+            f'<td class="chg"><span class="bar{"" if bar else " sum"}" '
+            f'style="--z:{zero:.1f}%;margin-left:{66 if low < 0 else 0}px">'
+            f'{strip}<s style="{side};color:{colour}">{format_money(change)}</s></span></td>'
+        )
+
+    def money_cell(value: float, coloured: bool = True) -> str:
+        kind = f" {value_class(value)}" if coloured and value_class(value) else ""
+        return f'<td class="num{kind}">{format_money(value)}</td>'
 
     def greek_cells(pair: str | None = None) -> str:
         if pair is None:
@@ -1457,15 +1560,10 @@ def inject_ytd_pnl(
             values = greeks_by_pair.loc[pair]
         else:
             values = None
-
-        cells = []
-        for _, column in greek_metrics:
-            value = 0.0 if values is None else float(values[column])
-            cells.append(
-                f'<td class="num {value_class(value)}">'
-                f"{html.escape(format_money(value))}</td>"
-            )
-        return "".join(cells)
+        return "".join(
+            money_cell(0.0 if values is None else float(values[column]), coloured=False)
+            for _, column in greek_metrics
+        )
 
     def expiry_cell(pair: str) -> str:
         expiries = sorted(
@@ -1474,212 +1572,98 @@ def inject_ytd_pnl(
                 for value in netted.loc[netted["Pair"].eq(pair), "ExpiryDate"]
             }
         )
-        text = " · ".join(date.strftime("%d %b %Y") for date in expiries) or "—"
-        return f'<td class="pnl-expiry">{html.escape(text)}</td>'
+        dates = [day(date, True) for date in expiries]
+        if len(dates) <= 2:
+            return f'<td class="exp">{", ".join(f"<span>{date}</span>" for date in dates) or "—"}</td>'
+        everything = "\n".join(dates)
+        return (
+            f'<td class="exp" data-tip="{everything}">'
+            f"{len(dates)} dates, <span>{dates[0]}</span> <span>to {dates[-1]}</span></td>"
+        )
 
-    current_class = value_class(current_pnl)
     if wow_change is None:
-        wow_text = "N/A"
-        wow_class = ""
-        comparison_label = "No 1-week comparison available"
-        contribution_rows = (
-            '<tr><td colspan="8" class="pnl-no-change">'
-            "No 1-week comparison date is available.</td></tr>"
-        )
+        comparison_label = "no CobDate at least a week earlier to compare with"
+        contribution_rows = '<tr><td colspan="8">No 1-week comparison date is available.</td></tr>'
+        pair_total = portfolio_total = change_cell(None, [])
     else:
-        wow_text = format_money(wow_change)
-        wow_class = value_class(wow_change)
-        comparison_label = f"vs {comparison_date:%d %b %Y}"
+        comparison_label = f"WoW against {day(comparison_date, True)}"
+        by_pair = [item[2] for item in contributors]
         contribution_rows = "".join(
-            "<tr>"
-            f"<td>{html.escape(pair)}</td>"
-            f'<td class="num {value_class(current)}">'
-            f"{html.escape(format_money(current))}</td>"
-            f'<td class="num {value_class(change)}">'
-            f"{html.escape(format_money(change))}</td>"
-            f"{greek_cells(pair)}"
-            f"{expiry_cell(pair)}"
-            "</tr>"
+            f"<tr><td>{html.escape(pair)}</td>{money_cell(current)}{change_cell(change, by_pair)}"
+            f"{greek_cells(pair)}{expiry_cell(pair)}</tr>"
             for pair, current, change in contributors
-        )
-        if not contribution_rows:
-            contribution_rows = (
-                '<tr><td colspan="8" class="pnl-no-change">'
-                "No currency-pair P&amp;L changes in this window.</td></tr>"
-            )
-
-    whole_book_row = (
-        '<tfoot><tr class="pnl-total-row"><td>Whole book</td>'
-        f'<td class="num {current_class}">{html.escape(format_money(current_pnl))}</td>'
-        f'<td class="num {wow_class}">{html.escape(wow_text)}</td>'
-        f"{greek_cells()}"
-        '<td class="pnl-expiry"></td>'
-        "</tr></tfoot>"
-    )
-
+        ) or '<tr><td colspan="8">No currency-pair P&amp;L changes in this window.</td></tr>'
+        pair_total = change_cell(wow_change, by_pair, bar=False)
+        portfolio_total = change_cell(wow_change, [item[2] for item in portfolio_performance], bar=False)
     portfolio_rows = "".join(
-        "<tr>"
-        f"<td>{html.escape(portfolio)}</td>"
-        f'<td class="num {value_class(current)}">'
-        f"{html.escape(format_money(current))}</td>"
-        + (
-            '<td class="num">N/A</td>'
-            if change is None
-            else f'<td class="num {value_class(change)}">'
-            f"{html.escape(format_money(change))}</td>"
-        )
-        + "</tr>"
+        f"<tr><td>{html.escape(portfolio)}</td>{money_cell(current)}"
+        f"{change_cell(change, [item[2] for item in portfolio_performance if item[2] is not None])}</tr>"
         for portfolio, current, change in portfolio_performance
     )
-    portfolio_whole_book_row = (
-        '<tfoot><tr class="pnl-total-row"><td>Whole book</td>'
-        f'<td class="num {current_class}">{html.escape(format_money(current_pnl))}</td>'
-        f'<td class="num {wow_class}">{html.escape(wow_text)}</td>'
-        "</tr></tfoot>"
-    )
 
-    book_svg = line_chart_svg(
-        [("Whole book", "#14866d", book_points)],
-        "book-pnl",
-        "Whole-book YTD P&L history",
-    )
-
-    latest_by_pair = (
-        pair_history.sort_values("CobDate")
-        .groupby("Pair", as_index=True)["YtdPnL"]
-        .last()
-    )
-    pair_order = (
-        latest_by_pair.abs().sort_values(ascending=False).index.tolist()
-    )
-    pair_series = []
-    legend_items = []
-    for index, pair in enumerate(pair_order):
-        color = PAIR_COLORS[index % len(PAIR_COLORS)]
-        subset = pair_history.loc[pair_history["Pair"].eq(pair)]
-        points = [
-            (pd.Timestamp(row.CobDate), float(row.YtdPnL))
-            for row in subset.itertuples()
+    def history(frame: pd.DataFrame, column: str) -> list[tuple[str, list[tuple[pd.Timestamp, float]]]]:
+        """Histories by name, the largest latest P&L first."""
+        series = [
+            (str(name), [(pd.Timestamp(row.CobDate), float(row.YtdPnL)) for row in rows.itertuples()])
+            for name, rows in frame.sort_values("CobDate").groupby(column)
         ]
-        pair_series.append((str(pair), color, points))
-        legend_items.append(
-            '<span class="pnl-legend-item">'
-            f'<i style="background:{color}"></i>{html.escape(str(pair))} '
-            f'<strong>{html.escape(format_money(float(latest_by_pair.loc[pair])))}</strong>'
-            "</span>"
-        )
+        return sorted(series, key=lambda item: abs(item[1][-1][1]), reverse=True)
 
-    pair_svg = line_chart_svg(
-        pair_series,
-        "pair-pnl",
-        "YTD P&L history by currency pair",
-    )
-
-    latest_by_portfolio = (
-        portfolio_history.sort_values("CobDate")
-        .groupby("Portfolio", as_index=True)["YtdPnL"]
-        .last()
-    )
-    portfolio_order = (
-        latest_by_portfolio.abs().sort_values(ascending=False).index.tolist()
-    )
-    portfolio_series = []
-    portfolio_legend_items = []
-    for index, portfolio in enumerate(portfolio_order):
-        color = PAIR_COLORS[index % len(PAIR_COLORS)]
-        subset = portfolio_history.loc[
-            portfolio_history["Portfolio"].eq(portfolio)
-        ]
-        points = [
-            (pd.Timestamp(row.CobDate), float(row.YtdPnL))
-            for row in subset.itertuples()
-        ]
-        portfolio_series.append((str(portfolio), color, points))
-        portfolio_legend_items.append(
-            '<span class="pnl-legend-item">'
-            f'<i style="background:{color}"></i>{html.escape(str(portfolio))} '
-            f'<strong>{html.escape(format_money(float(latest_by_portfolio.loc[portfolio])))}</strong>'
-            "</span>"
-        )
-
-    portfolio_svg = line_chart_svg(
-        portfolio_series,
-        "portfolio-pnl",
-        "YTD P&L history by portfolio",
-    )
+    pair_series = history(pair_history, "Pair")
+    portfolio_series = history(portfolio_history, "Portfolio")
+    book_svg = line_chart_svg([("Whole book", book_points)], "Whole-book YTD P&L history", 390)
+    pair_svg = line_chart_svg(pair_series, "YTD P&L history by currency pair", 465)
+    portfolio_svg = line_chart_svg(portfolio_series, "YTD P&L history by portfolio", 465)
 
     css = """
-.pnl-section{margin:0 0 24px}.pnl-section-head{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;margin:0 0 12px}
-.pnl-section-head h2{margin:0;font-size:21px}.pnl-section-head p{margin:4px 0 0;color:var(--muted);font-size:12px}
-.pnl-headlines{display:grid;grid-template-columns:repeat(2,minmax(0,260px));gap:12px;margin:0 0 12px}
-.pnl-kpi{background:#fff;border:1px solid var(--line);border-radius:12px;padding:15px 17px;box-shadow:0 4px 14px rgba(23,49,81,.05)}
-.pnl-kpi span,.pnl-kpi small{display:block;color:var(--muted);font-size:11px}.pnl-kpi strong{display:block;margin:5px 0 3px;font-size:25px}
-.pnl-contribution-card{margin:0 0 18px;background:#fff;border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 4px 14px rgba(23,49,81,.05)}
-.pnl-contribution-head{display:flex;justify-content:space-between;gap:12px;padding:13px 16px;border-bottom:1px solid var(--line)}
-.pnl-contribution-head h3{margin:0;font-size:15px}.pnl-contribution-head span{color:var(--muted);font-size:11px}
-.pnl-contribution-card table{font-size:12px}.pnl-contribution-card th{position:static;padding:9px 16px;cursor:default}.pnl-contribution-card td{padding:9px 16px}
-.pnl-contribution-card td.num{font-size:18px}
-.pnl-expiry{min-width:170px;white-space:normal;color:var(--muted);line-height:1.45}
-.pnl-total-row td{background:#edf3f9;border-top:2px solid #cbd6e2;font-weight:700}
-.pnl-positive{color:var(--pos)}.pnl-negative{color:var(--neg)}.pnl-no-change{text-align:center;color:var(--muted)}
-.pnl-card-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:0 10px 2px}
-.pnl-card-head h2{margin:0}.pnl-latest{font-size:19px;font-weight:700;color:var(--pos);white-space:nowrap}
-.pnl-card svg{display:block;width:100%;height:auto}.pnl-grid-line{stroke:#e7ecf2;stroke-width:1}
-.pnl-zero-line{stroke:#9ba8b6;stroke-width:1.25;stroke-dasharray:5 4}.pnl-axis-label{font-size:11px;fill:#687789}
-.pnl-point{stroke:#fff;stroke-width:1;cursor:crosshair}.pnl-point:hover{r:5}
-.pnl-legend{display:flex;flex-wrap:wrap;gap:8px 15px;padding:0 13px 12px;color:var(--muted);font-size:11px}
-.pnl-legend-item{display:inline-flex;align-items:center;gap:5px}.pnl-legend-item i{display:inline-block;width:9px;height:9px;border-radius:50%}
-.pnl-legend-item strong{color:var(--ink);font-weight:600}
-.pnl-portfolio-card{grid-column:1/-1}
-@media(max-width:1100px){.pnl-section-head{align-items:flex-start;flex-direction:column}.pnl-headlines{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:600px){.pnl-headlines{grid-template-columns:1fr}}
+.pnl{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(0,1fr);gap:34px 52px}
+.lines{display:grid;grid-template-columns:minmax(0,390fr) minmax(0,465fr) minmax(0,465fr);gap:34px 32px;margin-top:40px}
+.pnl>*,.lines>*{min-width:0}
+.chg{min-width:200px;width:30%}
+.pnl tbody td:first-child{white-space:normal}
+.exp span{white-space:nowrap}
+.bar{position:relative;display:block;height:18px;margin-right:62px}
+.bar::before{content:"";position:absolute;left:var(--z);top:-7px;bottom:-7px;border-left:1px solid var(--axis)}
+.bar.sum::before{display:none}
+.bar i{position:absolute;top:3px;height:12px}
+.bar s{position:absolute;top:0;line-height:18px;font-size:13px;font-weight:700;text-decoration:none}
+.exp{color:var(--muted);white-space:normal;min-width:100px}
+tfoot td{font-weight:700;border-top:1px solid var(--axis);border-bottom:0}
+svg .zero{stroke:var(--muted)}
+svg .ln path{fill:none;stroke:var(--plain);stroke-width:1.6;stroke-linejoin:round}
+svg .ln line{stroke:var(--plain);stroke-width:.8}
+svg .ln circle{fill:var(--plain)}
+svg .ln tspan{font-size:12.5px;font-weight:700;fill:var(--ink)}
+svg .ln .hit{fill:transparent}
+svg .ln.on path,svg .ln:hover path{stroke:var(--accent);stroke-width:2.4}
+svg .ln.on circle:not(.hit),svg .ln:hover circle:not(.hit){fill:var(--accent)}
+svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var(--accent)}
+@media(max-width:1000px){.pnl,.lines{grid-template-columns:minmax(0,1fr)}}
 """
-    markup = f"""
-<section class="pnl-section">
-  <div class="pnl-section-head">
-    <div><h2>YTD P&amp;L</h2><p>Rebased to the first available CobDate · Last observed trade P&amp;L is carried forward by UniqueID after disappearance</p></div>
-  </div>
-  <div class="pnl-headlines">
-    <article class="pnl-kpi"><span>Current P&amp;L</span><strong class="{current_class}">{html.escape(format_money(current_pnl))}</strong><small>As of {book_points[-1][0]:%d %b %Y}</small></article>
-    <article class="pnl-kpi"><span>WoW change</span><strong class="{wow_class}">{html.escape(wow_text)}</strong><small>{html.escape(comparison_label)}</small></article>
-  </div>
-  <div class="pnl-contribution-card">
-    <div class="pnl-contribution-head"><h3>Currency-pair contribution to WoW P&amp;L</h3><span>Only non-zero changes shown</span></div>
-    <table><thead><tr><th>Currency pair</th><th class="num">Current P&amp;L</th><th class="num">WoW contribution</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Expiry dates</th></tr></thead><tbody>{contribution_rows}</tbody>{whole_book_row}</table>
-  </div>
-  <div class="pnl-contribution-card">
-    <div class="pnl-contribution-head"><h3>Portfolio performance</h3><span>All portfolios · {html.escape(comparison_label)}</span></div>
-    <table><thead><tr><th>Portfolio</th><th class="num">Current YTD P&amp;L</th><th class="num">WoW P&amp;L</th></tr></thead><tbody>{portfolio_rows}</tbody>{portfolio_whole_book_row}</table>
-  </div>
-  <div class="chart-grid">
-    <article class="chart-card pnl-card">
-      <div class="pnl-card-head"><h2>Whole book</h2><div class="pnl-latest">{html.escape(format_money(latest_book))}</div></div>
-      {book_svg}
-    </article>
-    <article class="chart-card pnl-card">
-      <div class="pnl-card-head"><h2>Individual currency pairs</h2></div>
-      {pair_svg}
-      <div class="pnl-legend">{''.join(legend_items)}</div>
-    </article>
-    <article class="chart-card pnl-card pnl-portfolio-card">
-      <div class="pnl-card-head"><h2>Individual portfolios</h2></div>
-      {portfolio_svg}
-      <div class="pnl-legend">{''.join(portfolio_legend_items)}</div>
-    </article>
-  </div>
+
+    def lead(series: list[tuple[str, list[tuple[pd.Timestamp, float]]]]) -> str:
+        if len(series[0][1]) == 1:
+            return "No history yet"
+        return f"{html.escape(series[0][0])} is the largest. Hover over a line to highlight it"
+
+    section = f"""
+<section class="pnl">
+  <div><h2>P&amp;L by currency pair</h2><p class="cap">Only pairs that changed; {comparison_label}</p>
+    <div class="wrap"><table><thead><tr><th>Pair</th><th class="num">YTD P&amp;L</th><th>WoW</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Expiry</th></tr></thead><tbody>{contribution_rows}</tbody><tfoot><tr><td>Whole book</td>{money_cell(current_pnl)}{pair_total}{greek_cells()}<td></td></tr></tfoot></table></div></div>
+  <div><h2>P&amp;L by portfolio</h2><p class="cap">All portfolios, largest change first</p>
+    <div class="wrap"><table><thead><tr><th>Portfolio</th><th class="num">YTD P&amp;L</th><th>WoW</th></tr></thead><tbody>{portfolio_rows}</tbody><tfoot><tr><td>Whole book</td>{money_cell(current_pnl)}{portfolio_total}</tr></tfoot></table></div></div>
 </section>
-"""
-
-    document = output.read_text(encoding="utf-8")
-    if "</style>" not in document:
-        raise RuntimeError("Could not locate dashboard style hook")
-    document = document.replace("</style>", css + "\n</style>", 1)
-
-    chart_hook = '<section class="chart-grid"><article class="chart-card"><h2>Delta</h2>'
-    if chart_hook not in document:
-        raise RuntimeError("Could not locate dashboard chart hook")
-    document = document.replace(chart_hook, markup + "\n" + chart_hook, 1)
-    output.write_text(document, encoding="utf-8")
+<section class="lines">
+  <div><h2>Whole book, YTD P&amp;L</h2><p class="cap">Since {day(book_points[0][0], True)}</p><div class="chart">{book_svg}</div></div>
+  <div><h2>By currency pair, YTD P&amp;L</h2><p class="cap">{lead(pair_series)}</p><div class="chart">{pair_svg}</div></div>
+  <div><h2>By portfolio, YTD P&amp;L</h2><p class="cap">{lead(portfolio_series)}</p><div class="chart">{portfolio_svg}</div></div>
+</section>"""
+    notes = (
+        "<p>P&amp;L: rebased to the first available CobDate. The last observed trade P&amp;L is carried forward by "
+        "UniqueID after the trade disappears. WoW compares with the latest CobDate at least 7 days earlier. "
+        "Blue is a gain, red is a loss.</p>"
+    )
+    add_to_page(output, css, section, notes)
 
 
 def main() -> None:
@@ -1701,7 +1685,8 @@ def main() -> None:
     book_history, pair_history, portfolio_history = build_ytd_pnl_streams(
         history, as_of
     )
-    write_html_dashboard(trades, netted, output, as_of)
+    headline = build_headline(book_history, pair_history, netted, as_of)
+    write_html_dashboard(trades, netted, output, as_of, **headline)
     inject_ytd_pnl(
         output, book_history, pair_history, portfolio_history, netted
     )

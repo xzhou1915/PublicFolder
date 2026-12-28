@@ -6,7 +6,7 @@
 
     ms.use()                                   # load mystyle.mplstyle from this folder
     fig, ax = plt.subplots()
-    ... draw, using ms.BASE / ms.PLAIN / ms.ACCENT / ms.RED / ms.BLUE ...
+    ... draw, using ms.BASE / ms.PLAIN / ms.ACCENT / ms.ACCENT2 / ms.RED / ms.BLUE ...
     ms.finish(fig, title='The conclusion, in one line',
               subtitle='What is measured, units | as of date',
               stats=[('Key number 1', ms.INK)], notes=['Source: ...'])
@@ -18,11 +18,13 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 # Colour has a job: grey is context, one colour is the point.
+# Everything stays in cool blues and greys; red is the only warm colour.
 INK = '#1f1f1f'      # titles and main text
 MUTED = '#6b6b6b'    # subtitles, notes, axis text
 BASE = '#5f7488'     # the data, when nothing needs highlighting
 PLAIN = '#b9c3cd'    # context: everything that is not the point
-ACCENT = '#e6820e'   # the one thing the chart is about
+ACCENT = '#1f4e79'   # the one thing the chart is about: deep blue
+ACCENT2 = '#7393b3'  # a second series beside ACCENT, lighter in the same blue
 RED = '#d1362f'      # bad news: loss, risk up
 BLUE = '#2b7bcb'     # good news: gain, risk down
 
