@@ -78,7 +78,8 @@ svg .ln .hit{fill:transparent}
 svg .ln.on path,svg .ln:hover path{stroke:var(--accent);stroke-width:2.4}
 svg .ln.on circle:not(.hit),svg .ln:hover circle:not(.hit){fill:var(--accent)}
 svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var(--accent)}
-@media(max-width:1000px){.pnl,.lines{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1240px){.pnl{grid-template-columns:minmax(0,1fr)}.pnl>div:last-child{max-width:640px}.lines{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:800px){.lines{grid-template-columns:minmax(0,1fr)}}
 
 .payoffs{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:34px 40px;align-items:start;margin-top:12px}
 .payoffs>*{min-width:0}
@@ -100,6 +101,7 @@ svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var
 .legs th,.legs td{padding-top:5px;padding-bottom:5px}
 .legs th{box-shadow:inset 0 -1px 0 var(--grid)}
 .conf{color:var(--muted)}.conf.medium{color:var(--ink)}.conf.low{color:var(--ink);font-weight:700}.conf.ambiguous{color:var(--red);font-weight:700}
+#payoffChart{max-width:760px}
 #payoffChart svg{overflow:hidden}
 #payoffChart .k{stroke:var(--plain);stroke-dasharray:4 3}
 #payoffChart .spot{stroke:var(--ink);stroke-width:1.5;stroke-dasharray:6 4}
@@ -122,7 +124,7 @@ svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var
     <div class="wrap"><table><thead><tr><th>Portfolio</th><th class="num">YTD P&amp;L</th><th>WoW</th></tr></thead><tbody><tr><td>Alpha</td><td class="num good">+$200k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:66.7%;background:var(--blue)"></i><s style="left:calc(100.0% + 5px);color:var(--blue)">+$200k</s></span></td></tr><tr><td>CrossBook</td><td class="num bad">−$100k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:0.0%;width:33.3%;background:var(--red)"></i><s style="right:calc(100.0% + 5px);color:var(--red)">−$100k</s></span></td></tr><tr><td>Book-3</td><td class="num good">+$45.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:15.0%;background:var(--blue)"></i><s style="left:calc(48.3% + 5px);color:var(--blue)">+$45.0k</s></span></td></tr><tr><td>G10</td><td class="num good">+$40.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:13.3%;background:var(--blue)"></i><s style="left:calc(46.7% + 5px);color:var(--blue)">+$40.0k</s></span></td></tr><tr><td>Book-C</td><td class="num bad">−$32.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:22.7%;width:10.7%;background:var(--red)"></i><s style="right:calc(77.3% + 5px);color:var(--red)">−$32.0k</s></span></td></tr><tr><td>Book-2</td><td class="num bad">−$30.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:23.3%;width:10.0%;background:var(--red)"></i><s style="right:calc(76.7% + 5px);color:var(--red)">−$30.0k</s></span></td></tr><tr><td>Book-B</td><td class="num good">+$23.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:7.7%;background:var(--blue)"></i><s style="left:calc(41.0% + 5px);color:var(--blue)">+$23.0k</s></span></td></tr><tr><td>Book-1</td><td class="num good">+$20.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:6.7%;background:var(--blue)"></i><s style="left:calc(40.0% + 5px);color:var(--blue)">+$20.0k</s></span></td></tr><tr><td>EM</td><td class="num bad">−$20.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:26.7%;width:6.7%;background:var(--red)"></i><s style="right:calc(73.3% + 5px);color:var(--red)">−$20.0k</s></span></td></tr><tr><td>Beta</td><td class="num good">+$15.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:5.0%;background:var(--blue)"></i><s style="left:calc(38.3% + 5px);color:var(--blue)">+$15.0k</s></span></td></tr><tr><td>Book-4</td><td class="num bad">−$15.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:28.3%;width:5.0%;background:var(--red)"></i><s style="right:calc(71.7% + 5px);color:var(--red)">−$15.0k</s></span></td></tr><tr><td>Book-A</td><td class="num bad">−$14.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:28.7%;width:4.7%;background:var(--red)"></i><s style="right:calc(71.3% + 5px);color:var(--red)">−$14.0k</s></span></td></tr><tr><td>Book-D</td><td class="num good">+$13.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:4.3%;background:var(--blue)"></i><s style="left:calc(37.7% + 5px);color:var(--blue)">+$13.0k</s></span></td></tr><tr><td>Asia</td><td class="num good">+$10.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:3.3%;background:var(--blue)"></i><s style="left:calc(36.7% + 5px);color:var(--blue)">+$10.0k</s></span></td></tr><tr><td>Macro</td><td class="num good">+$10.0k</td><td class="chg"><span class="bar" style="--z:33.3%;margin-left:66px"><i style="left:33.3%;width:3.3%;background:var(--blue)"></i><s style="left:calc(36.7% + 5px);color:var(--blue)">+$10.0k</s></span></td></tr></tbody><tfoot><tr><td>Whole book</td><td class="num good">+$165k</td><td class="chg"><span class="bar sum" style="--z:33.3%;margin-left:66px"><s style="left:calc(33.3% + 5px);color:var(--blue)">+$165k</s></span></td></tr></tfoot></table></div></div>
 </section>
 <section class="lines">
-  <div><h2>Whole book, YTD P&amp;L</h2><p class="cap">Since 12 Sep 2026</p><div class="chart"><svg viewBox="0 0 390 300" style="--w:390px;max-width:526px" role="img" aria-label="Whole-book YTD P&amp;L history">
+  <div><h2>Whole book, YTD P&amp;L</h2><p class="cap">Since 12 Sep 2026</p><div class="chart"><svg viewBox="0 0 390 300" style="--w:390px;max-width:448px" role="img" aria-label="Whole-book YTD P&amp;L history">
 <line x1="54" y1="261.8" x2="329.2" y2="261.8" class="zero"/>
 <text x="47" y="265.8" text-anchor="end">0</text>
 <line x1="54" y1="189.8" x2="329.2" y2="189.8" class="g"/>
@@ -137,7 +139,7 @@ svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var
 <text x="325.2" y="293" text-anchor="end">22 Sep</text>
 <g class="ln on"><path d="M58.0 261.8 L325.2 24.2"/><circle cx="325.2" cy="24.2" r="4"/><text x="340.2" y="28.2"><tspan>+$165k</tspan></text><circle cx="58.0" cy="261.8" r="7" class="hit" data-tip="Whole book, 12 Sep 2026: $0"/><circle cx="325.2" cy="24.2" r="7" class="hit" data-tip="Whole book, 22 Sep 2026: +$165k"/></g>
 </svg></div></div>
-  <div><h2>By currency pair, YTD P&amp;L</h2><p class="cap">EURUSD is the largest. Hover over a line to highlight it</p><div class="chart"><svg viewBox="0 0 465 300" style="--w:465px;max-width:628px" role="img" aria-label="YTD P&amp;L history by currency pair">
+  <div><h2>By currency pair, YTD P&amp;L</h2><p class="cap">EURUSD is the largest. Hover over a line to highlight it</p><div class="chart"><svg viewBox="0 0 465 300" style="--w:465px;max-width:535px" role="img" aria-label="YTD P&amp;L history by currency pair">
 <line x1="54" y1="222.2" x2="351.8" y2="222.2" class="zero"/>
 <text x="47" y="226.2" text-anchor="end">0</text>
 <line x1="54" y1="123.2" x2="351.8" y2="123.2" class="g"/>
@@ -158,7 +160,7 @@ svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var
 <g class="ln"><path d="M58.0 222.2 L347.8 162.8"/><circle cx="347.8" cy="162.8" r="3"/><text x="362.8" y="166.8">GBPUSD <tspan>+$30.0k</tspan></text><circle cx="58.0" cy="222.2" r="7" class="hit" data-tip="GBPUSD, 12 Sep 2026: $0"/><circle cx="347.8" cy="162.8" r="7" class="hit" data-tip="GBPUSD, 22 Sep 2026: +$30.0k"/></g>
 <g class="ln on"><path d="M58.0 222.2 L347.8 24.2"/><circle cx="347.8" cy="24.2" r="3"/><text x="362.8" y="28.2">EURUSD <tspan>+$100k</tspan></text><circle cx="58.0" cy="222.2" r="7" class="hit" data-tip="EURUSD, 12 Sep 2026: $0"/><circle cx="347.8" cy="24.2" r="7" class="hit" data-tip="EURUSD, 22 Sep 2026: +$100k"/></g>
 </svg></div></div>
-  <div><h2>By portfolio, YTD P&amp;L</h2><p class="cap">Alpha is the largest. Hover over a line to highlight it</p><div class="chart"><svg viewBox="0 0 465 300" style="--w:465px;max-width:628px" role="img" aria-label="YTD P&amp;L history by portfolio">
+  <div><h2>By portfolio, YTD P&amp;L</h2><p class="cap">Alpha is the largest. Hover over a line to highlight it</p><div class="chart"><svg viewBox="0 0 465 300" style="--w:465px;max-width:535px" role="img" aria-label="YTD P&amp;L history by portfolio">
 <line x1="54" y1="261.8" x2="339.8" y2="261.8" class="g"/>
 <text x="47" y="265.8" text-anchor="end">−$100k</text>
 <line x1="54" y1="182.6" x2="339.8" y2="182.6" class="zero"/>

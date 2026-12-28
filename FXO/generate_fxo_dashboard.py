@@ -1,5 +1,22 @@
 #!/usr/bin/env python3
-"""Generate an HTML FXO dashboard from the 18-column headerless position file."""
+"""FX option dashboard from a table of positions (18 columns, one row per trade and CobDate).
+
+In Jupyter, with the positions in a DataFrame df:
+
+    import sys
+    sys.path.append("C:/path/to/PublicFolder/FXO")
+    from generate_fxo_dashboard import fxo_dashboard
+
+    fxo_dashboard(df)                                # shows the page under the cell
+    fxo_dashboard(df, save_to="fxo_dashboard.html")  # and keeps it as a file
+
+From the command line, with a headerless CSV:
+
+    python generate_fxo_dashboard.py positions.csv
+
+The columns are listed in INPUT_COLUMNS. A DataFrame may have them in any order and may
+have more of them; P&L history and WoW need the earlier CobDates in it as well.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +28,7 @@ import math
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
 import pandas as pd
@@ -139,17 +157,48 @@ def print_spot_rate_log(
             )
 
 
-def load_position_history(
-    path: Path,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
-    trades = pd.read_csv(path, header=None)
-    if trades.shape[1] != len(INPUT_COLUMNS):
-        raise ValueError(
-            f"Expected {len(INPUT_COLUMNS)} columns, found {trades.shape[1]}"
-        )
+def arrange_columns(positions: pd.DataFrame) -> pd.DataFrame:
+    """A copy with exactly INPUT_COLUMNS, found by name, or by position when there are no names."""
 
+    def key(name: object) -> str:
+        return "".join(character for character in str(name).lower() if character.isalnum())
+
+    wanted = {key(name): name for name in INPUT_COLUMNS}
+    if any(key(name) in wanted for name in positions.index.names if name is not None):
+        positions = positions.reset_index()
+    found = {key(name): name for name in positions.columns}
+    missing = [name for name in INPUT_COLUMNS if key(name) not in found]
+    if not missing:
+        trades = positions[[found[name] for name in wanted]].copy()
+    elif len(positions.columns) == len(INPUT_COLUMNS) and not any(
+        key(name) in wanted and wanted[key(name)] != expected
+        for name, expected in zip(positions.columns, INPUT_COLUMNS)
+    ):
+        trades = positions.copy()
+        renamed = [
+            f"{name} as {expected}"
+            for name, expected in zip(positions.columns, INPUT_COLUMNS)
+            if isinstance(name, str) and expected in missing
+        ]
+        if renamed:
+            print(f"Columns read by position: {', '.join(renamed)}")
+    else:
+        raise ValueError(
+            f"Missing columns: {', '.join(missing)}. "
+            f"The data has {len(positions.columns)}: {', '.join(map(str, positions.columns))}"
+        )
     trades.columns = INPUT_COLUMNS
-    trades = trades.copy()
+    # Snapshots joined with concat repeat their index; the code below needs it unique.
+    return trades.reset_index(drop=True)
+
+
+def prepare_positions(
+    positions: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
+    """Checked history, the latest snapshot and its CobDate."""
+    if positions.empty:
+        raise ValueError("There are no positions in the data")
+    trades = arrange_columns(positions)
 
     for column in ("CobDate", "ExpiryDate", "TradeDate"):
         trades[column] = pd.to_datetime(trades[column], errors="raise")
@@ -431,7 +480,7 @@ def line_chart_svg(
         return top + (high - value) / (high - low) * (floor - top)
 
     parts = [
-        f'<svg viewBox="0 0 {width} {height}" style="--w:{width}px;max-width:{width * 1.35:.0f}px" role="img" '
+        f'<svg viewBox="0 0 {width} {height}" style="--w:{width}px;max-width:{width * 1.15:.0f}px" role="img" '
         f'aria-label="{html.escape(aria_label)}">'
     ]
     for value, label in money_ticks(low, high):
@@ -1336,6 +1385,7 @@ def inject_structure_analysis(
 .legs th,.legs td{padding-top:5px;padding-bottom:5px}
 .legs th{box-shadow:inset 0 -1px 0 var(--grid)}
 .conf{color:var(--muted)}.conf.medium{color:var(--ink)}.conf.low{color:var(--ink);font-weight:700}.conf.ambiguous{color:var(--red);font-weight:700}
+#payoffChart{max-width:760px}
 #payoffChart svg{overflow:hidden}
 #payoffChart .k{stroke:var(--plain);stroke-dasharray:4 3}
 #payoffChart .spot{stroke:var(--ink);stroke-width:1.5;stroke-dasharray:6 4}
@@ -1638,7 +1688,8 @@ svg .ln .hit{fill:transparent}
 svg .ln.on path,svg .ln:hover path{stroke:var(--accent);stroke-width:2.4}
 svg .ln.on circle:not(.hit),svg .ln:hover circle:not(.hit){fill:var(--accent)}
 svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var(--accent)}
-@media(max-width:1000px){.pnl,.lines{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:1240px){.pnl{grid-template-columns:minmax(0,1fr)}.pnl>div:last-child{max-width:640px}.lines{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:800px){.lines{grid-template-columns:minmax(0,1fr)}}
 """
 
     def lead(series: list[tuple[str, list[tuple[pd.Timestamp, float]]]]) -> str:
@@ -1666,21 +1717,14 @@ svg .ln.on text,svg .ln.on tspan,svg .ln:hover text,svg .ln:hover tspan{fill:var
     add_to_page(output, css, section, notes)
 
 
-def main() -> None:
-    args = parse_args()
-    if not args.input_csv.is_file():
-        raise FileNotFoundError(f"CSV file not found: {args.input_csv}")
-
-    history, trades, as_of = load_position_history(args.input_csv)
+def build_dashboard(positions: pd.DataFrame, output: Path, log: bool = True) -> None:
+    """Write the page to output. log prints the rates used and how the trades were grouped."""
+    if output.suffix.lower() != ".html":
+        raise ValueError("Output path must use the .html extension")
+    history, trades, as_of = prepare_positions(positions)
     netted = net_trades(trades)
     if netted.empty:
         raise ValueError("The latest CobDate contains no trades to plot")
-
-    output = args.output or args.input_csv.with_name(
-        f"{args.input_csv.stem}_dashboard.html"
-    )
-    if output.suffix.lower() != ".html":
-        raise ValueError("Output path must use the .html extension")
 
     book_history, pair_history, portfolio_history = build_ytd_pnl_streams(
         history, as_of
@@ -1702,6 +1746,10 @@ def main() -> None:
         spot_reference_date,
     )
 
+    if not log:
+        if spot_error:
+            print(f"No spot rates, so payoffs have no spot line and crosses no USD payoff: {spot_error}")
+        return
     print(f"Latest CobDate: {as_of:%Y-%m-%d}")
     print(
         f"YTD P&L range: {book_history['CobDate'].min():%Y-%m-%d} "
@@ -1715,6 +1763,43 @@ def main() -> None:
     )
     print_spot_rate_log(pairs, spot_rates, spot_reference_date, spot_error)
     print_structure_grouping_log(structures)
+
+
+def fxo_dashboard(
+    df: pd.DataFrame,
+    save_to: str | Path | None = None,
+    height: int = 900,
+    log: bool = False,
+) -> None:
+    """Show the dashboard for the positions in df under the notebook cell. df is not changed.
+
+    save_to   also keep the page as this .html file (None = do not save)
+    height    height of the page in the notebook, in pixels; it scrolls inside
+    log       print the spot rates used and how the trades were grouped into structures
+    """
+    from IPython.display import HTML, display
+
+    with TemporaryDirectory() as folder:
+        output = Path(save_to) if save_to else Path(folder) / "fxo_dashboard.html"
+        build_dashboard(df, output, log)
+        page = output.read_text(encoding="utf-8")
+    # A frame of its own keeps the page's style and the notebook's style apart.
+    display(
+        HTML(
+            f'<div><iframe srcdoc="{html.escape(page)}" title="FX options dashboard" '
+            f'style="width:100%;height:{int(height)}px;border:0"></iframe></div>'
+        )
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.input_csv.is_file():
+        raise FileNotFoundError(f"CSV file not found: {args.input_csv}")
+    output = args.output or args.input_csv.with_name(
+        f"{args.input_csv.stem}_dashboard.html"
+    )
+    build_dashboard(pd.read_csv(args.input_csv, header=None), output)
 
 
 if __name__ == "__main__":
