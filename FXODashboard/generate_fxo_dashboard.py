@@ -23,10 +23,10 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib.util
 import itertools
 import json
 import math
-import sys
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -37,18 +37,25 @@ import pandas as pd
 
 
 def load_mystyle():
-    """The shared chart style (colours, number format): next to this file, or in ../VaRDashboard."""
+    """The shared chart style (colours, number format): next to this file, or in ../VaRDashboard.
+
+    Read by its path, so another mystyle that the notebook already imported is neither used
+    nor replaced.
+    """
     here = Path(__file__).resolve().parent
-    sys.path.extend([str(here), str(here.parent / "VaRDashboard")])
-    try:
-        import mystyle
-    except ModuleNotFoundError as error:
-        if error.name != "mystyle":
-            raise
-        raise ModuleNotFoundError(
-            f"mystyle.py not found: put it in {here} or in {here.parent / 'VaRDashboard'}"
-        ) from None
-    return mystyle
+    for folder in (here, here.parent / "VaRDashboard"):
+        path = folder / "mystyle.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("fxo_mystyle", path)
+            style = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(style)
+            if not hasattr(style, "ACCENT2"):
+                raise ImportError(
+                    f"{path} is an older version without ACCENT2. "
+                    "Replace it with the mystyle.py from the FXODashboard folder on GitHub."
+                )
+            return style
+    raise ModuleNotFoundError(f"mystyle.py not found: put it in {here}")
 
 
 ms = load_mystyle()
@@ -1291,24 +1298,25 @@ def infer_option_structures(trades: pd.DataFrame) -> list[dict]:
     return structures
 
 
-def combine_structures_by_pair(components: list[dict]) -> list[dict]:
-    by_pair: defaultdict[str, list[dict]] = defaultdict(list)
+def combine_structures_by_expiry(components: list[dict]) -> list[dict]:
+    """One structure per pair and expiry date; different expiries are never added together."""
+    by_expiry: defaultdict[tuple[str, str], list[dict]] = defaultdict(list)
     for component in components:
-        by_pair[component["pair"]].append(component)
+        by_expiry[component["pair"], component["expiry"]].append(component)
 
     combined = []
     confidence_rank = {"High": 0, "Medium": 1, "Low": 2, "Ambiguous": 3}
-    for pair in sorted(by_pair):
-        pair_components = by_pair[pair]
-        if len(pair_components) == 1:
-            structure = dict(pair_components[0])
-            structure["legs"] = [dict(leg) for leg in pair_components[0]["legs"]]
+    for pair, expiry in sorted(by_expiry):
+        same_expiry = by_expiry[pair, expiry]
+        if len(same_expiry) == 1:
+            structure = dict(same_expiry[0])
+            structure["legs"] = [dict(leg) for leg in same_expiry[0]["legs"]]
             structure["componentCount"] = 1
             structure["componentLabels"] = [structure["label"]]
         else:
             label_counts: defaultdict[str, int] = defaultdict(int)
             legs = []
-            for component in pair_components:
+            for component in same_expiry:
                 label_counts[component["label"]] += 1
                 for leg in component["legs"]:
                     copied_leg = dict(leg)
@@ -1316,7 +1324,6 @@ def combine_structures_by_pair(components: list[dict]) -> list[dict]:
                     legs.append(copied_leg)
             legs.sort(
                 key=lambda leg: (
-                    leg["expiry"],
                     leg["optionType"],
                     leg["strike"],
                     leg["uniqueId"],
@@ -1331,7 +1338,7 @@ def combine_structures_by_pair(components: list[dict]) -> list[dict]:
             for leg, weight in zip(legs, weights):
                 leg["payoffWeight"] = weight
             confidence = max(
-                (component["confidence"] for component in pair_components),
+                (component["confidence"] for component in same_expiry),
                 key=lambda value: confidence_rank.get(value, confidence_rank["Ambiguous"]),
             )
             structure = {
@@ -1340,25 +1347,23 @@ def combine_structures_by_pair(components: list[dict]) -> list[dict]:
                 "direction": "Combined",
                 "label": "Combined: " + " + ".join(component_labels),
                 "confidence": confidence,
-                "expiry": " / ".join(
-                    sorted({component["expiry"] for component in pair_components})
-                ),
+                "expiry": expiry,
                 "shore": " / ".join(
-                    sorted({component["shore"] for component in pair_components})
+                    sorted({component["shore"] for component in same_expiry})
                 ),
                 "strikes": " / ".join(
                     f"{leg['optionType'][0]} {leg['strike']:g}" for leg in legs
                 ),
                 "ratio": notional_ratio_label(legs),
-                "pnl": sum(component["pnl"] for component in pair_components),
-                "delta": sum(component["delta"] for component in pair_components),
-                "gamma": sum(component["gamma"] for component in pair_components),
-                "vega": sum(component["vega"] for component in pair_components),
-                "theta": sum(component["theta"] for component in pair_components),
+                "pnl": sum(component["pnl"] for component in same_expiry),
+                "delta": sum(component["delta"] for component in same_expiry),
+                "gamma": sum(component["gamma"] for component in same_expiry),
+                "vega": sum(component["vega"] for component in same_expiry),
+                "theta": sum(component["theta"] for component in same_expiry),
                 "payoffMode": mode,
                 "payoutCurrency": payout_currency,
                 "legs": legs,
-                "componentCount": len(pair_components),
+                "componentCount": len(same_expiry),
                 "componentLabels": component_labels,
             }
         structure["id"] = f"S{len(combined) + 1:03d}"
@@ -1593,7 +1598,7 @@ def inject_structure_analysis(
     rate_as_of: str | None = None,
 ) -> list[dict]:
     components = infer_option_structures(trades)
-    structures = combine_structures_by_pair(components)
+    structures = combine_structures_by_expiry(components)
     spot_rates = spot_rates or {}
     usd_rates = {
         str(currency).upper(): float(rate)
@@ -1671,7 +1676,6 @@ def inject_structure_analysis(
             f"<td>{html.escape(leg['sideLabel'])} {html.escape(leg['optionType'])}</td>"
             f'<td class="num">{leg["strike"]:g}</td>'
             f'<td class="num">{notional_text(leg)}</td>'
-            f"<td>{html.escape(leg['expiry'])}</td>"
             f"<td>{html.escape(leg['shore'])}</td>"
             f"{money_cells(leg)}</tr>"
             for leg in structure["legs"]
@@ -1679,9 +1683,9 @@ def inject_structure_analysis(
         rows.append(
             f'<tr class="structure-row" data-structure-id="{structure["id"]}" '
             'tabindex="0" role="button" aria-expanded="false">'
-            f'<td>{html.escape(structure["label"])}</td>'
             f'<td>{html.escape(structure["pair"])}</td>'
-            f"{list_cell(structure['expiry'], ' / ', lambda items: [f'{len(items)} dates,', items[0], f'to {items[-1]}'])}"
+            f'<td>{structure["expiry"]}</td>'
+            f'<td class="name">{html.escape(structure["label"])}</td>'
             f"{list_cell(structure['strikes'], ' / ', lambda items: strike_range(structure['legs']))}"
             f"{list_cell(structure['ratio'].replace(' : ', ':'), ':', lambda items: ['see legs'])}"
             f"{money_cells(structure)}"
@@ -1689,7 +1693,7 @@ def inject_structure_analysis(
             "</tr>"
             f'<tr class="legs" data-structure-detail="{structure["id"]}" hidden>'
             '<td colspan="11"><div class="wrap"><table><thead><tr><th>Component</th><th>Unique ID</th><th>Leg</th>'
-            '<th class="num">Strike</th><th class="num">Notional</th><th>Expiry</th><th>Shore</th>'
+            '<th class="num">Strike</th><th class="num">Notional</th><th>Shore</th>'
             '<th class="num">P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th>'
             f'<th class="num">Vega</th><th class="num">Theta</th></tr></thead><tbody>{leg_rows}</tbody></table></div></td></tr>'
         )
@@ -1706,11 +1710,12 @@ def inject_structure_analysis(
 .payoffs>.wrap>table{font-size:13px}
 .payoffs th,.payoffs td{padding-left:6px;padding-right:6px}
 .structure-row{cursor:pointer}
-.structure-row td:first-child,.many{white-space:normal}
-.structure-row td:first-child{min-width:120px}
+.structure-row .name,.many{white-space:normal}
+.structure-row .name{min-width:120px}
 .many span{white-space:nowrap}
 .structure-row.selected,.structure-row.selected:hover{background:var(--wash)}
-.structure-row.selected td:first-child{font-weight:700;color:var(--accent)}
+.structure-row.selected td:nth-child(-n+3){color:var(--accent)}
+.structure-row.selected td:first-child{font-weight:700}
 .structure-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .structure-row td:first-child,.payoffs>.wrap>table>thead th:first-child{padding-left:6px}
 .legs:hover{background:none}
@@ -1731,20 +1736,19 @@ def inject_structure_analysis(
 """
     section = f"""
 <section class="part">
-  <header><h2>Option payoffs by currency pair</h2></header>
-  <p class="cap">One combined structure per pair. Click a row for its legs and payoff</p>
+  <header><h2>Option payoffs by pair and expiry</h2></header>
+  <p class="cap">One row per currency pair and expiry date. Click a row for its legs and payoff</p>
   <div class="payoffs">
-    <div class="wrap"><table><thead><tr><th>Structure</th><th>Pair</th><th>Expiry</th><th>Strikes</th><th>Ratio</th><th class="num">P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Confidence</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+    <div class="wrap"><table><thead><tr><th>Pair</th><th>Expiry</th><th>Structure</th><th>Strikes</th><th>Ratio</th><th class="num">P&amp;L</th><th class="num">Delta</th><th class="num">Gamma</th><th class="num">Vega</th><th class="num">Theta</th><th>Confidence</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div>
     <div class="pick"><h2 id="payoffTitle">Terminal payoff</h2><p class="cap" id="payoffMeta">Select a structure</p><div id="payoffChart"></div></div>
   </div>
 </section>"""
     notes = (
         "<p>Structures: components are inferred using pair, expiry, shore, notional currency, option type, signed risks, "
-        "strikes and notionals, then consolidated into one payoff per currency pair.</p>"
+        "strikes and notionals, then added up only when both the pair and the expiry date are the same.</p>"
         "<p>Payoffs: terminal intrinsic payoff before premium, in USD. USD-base pairs are converted at each scenario "
         "terminal rate; cross-currency quote payoffs use the latest indicative quote-currency per USD rate. Current MTM "
-        "P&amp;L is shown separately and is not added to the curve. When expiries differ, this is a combined terminal-rate "
-        "scenario rather than a same-date expiry payoff. Spot and conversion rates: indicative daily rates by "
+        "P&amp;L is shown separately and is not added to the curve. Spot and conversion rates: indicative daily rates by "
         '<a href="https://www.exchangerate-api.com" target="_blank" rel="noopener noreferrer">Exchange Rate API</a>'
         f"{', updated ' + html.escape(rate_as_of) if rate_as_of else ''}.</p>"
     )
@@ -1782,15 +1786,14 @@ const FXO_STRUCTURES=__STRUCTURE_JSON__;
     const hasSpot=Number.isFinite(structure.spotRate)&&structure.spotRate>0;
     $("payoffTitle").textContent=structure.pair+", "+structure.label;
     if(!structure.usdPayoffMode){
-      $("payoffMeta").textContent="Expiry "+structure.expiry.replaceAll(" / ",", ");
+      $("payoffMeta").textContent="Expiry "+structure.expiry;
       chart.innerHTML='<div class="none"></div>';
       chart.firstChild.textContent="USD payoff unavailable: "+structure.usdPayoffUnavailableReason+".";
       return;
     }
     const conversion=structure.usdPayoffMode==="terminal"?"; "+structure.payoutCurrency+" converted at each terminal rate":
       structure.usdPayoffMode==="spot"?"; converted at "+formatRate(structure.usdQuotePerUsd)+" "+structure.payoutCurrency+" per USD ("+dayOf(structure.usdConversionAsOf)+")":"";
-    const expiries=structure.expiry.split(" / ");
-    $("payoffMeta").textContent="Payoff in USD, "+(expiries.length>1?expiries.length+" expiries from "+expiries[0]+" to "+expiries[expiries.length-1]:"expiry "+structure.expiry)+conversion+(hasSpot?". Spot as of "+dayOf(structure.spotAsOf):". Spot rate unavailable");
+    $("payoffMeta").textContent="Payoff in USD, expiry "+structure.expiry+conversion+(hasSpot?". Spot as of "+dayOf(structure.spotAsOf):". Spot rate unavailable");
     const strikes=structure.legs.map(leg=>leg.strike),anchors=hasSpot?strikes.concat([structure.spotRate]):strikes;
     const minimum=Math.min(...anchors),maximum=Math.max(...anchors),span=Math.max(maximum-minimum,Math.abs(minimum)*.12,.01);
     const low=Math.max(0,minimum-span*.75),high=maximum+span*.75,points=[];
