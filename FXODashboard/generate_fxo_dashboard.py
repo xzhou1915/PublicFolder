@@ -14,7 +14,8 @@ From the command line, with a headerless CSV:
 
     python generate_fxo_dashboard.py positions.csv
 
-Needs only this file and mystyle.py, in the same folder or in ../VaRDashboard.
+The chart style is the shared VaRDashboard/mystyle.py; keep the two folders side by side
+(or change MYSTYLE below).
 The columns are listed in INPUT_COLUMNS. A DataFrame may have them in any order and may
 have more of them; P&L history and WoW need the earlier CobDates in it as well.
 """
@@ -36,26 +37,29 @@ from urllib.request import Request, urlopen
 import pandas as pd
 
 
+MYSTYLE = Path(__file__).resolve().parents[1] / "VaRDashboard" / "mystyle.py"
+
+
 def load_mystyle():
-    """The shared chart style (colours, number format): next to this file, or in ../VaRDashboard.
+    """The shared chart style (colours, number format).
 
     Read by its path, so another mystyle that the notebook already imported is neither used
     nor replaced.
     """
-    here = Path(__file__).resolve().parent
-    for folder in (here, here.parent / "VaRDashboard"):
-        path = folder / "mystyle.py"
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("fxo_mystyle", path)
-            style = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(style)
-            if not hasattr(style, "ACCENT2"):
-                raise ImportError(
-                    f"{path} is an older version without ACCENT2. "
-                    "Replace it with the mystyle.py from the FXODashboard folder on GitHub."
-                )
-            return style
-    raise ModuleNotFoundError(f"mystyle.py not found: put it in {here}")
+    if not MYSTYLE.is_file():
+        raise ModuleNotFoundError(
+            f"{MYSTYLE} not found. Put the FXODashboard folder next to VaRDashboard, "
+            f"or change MYSTYLE in {Path(__file__).name}."
+        )
+    spec = importlib.util.spec_from_file_location("fxo_mystyle", MYSTYLE)
+    style = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(style)
+    if not hasattr(style, "ACCENT2"):
+        raise ImportError(
+            f"{MYSTYLE} is an older version without ACCENT2. "
+            "Replace it with VaRDashboard/mystyle.py from GitHub."
+        )
+    return style
 
 
 ms = load_mystyle()
